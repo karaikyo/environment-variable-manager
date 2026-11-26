@@ -1,4 +1,5 @@
 //! Application commands and queries for the portable environment manager.
+pub mod entry_expansion;
 pub mod history_comparison;
 mod icons;
 pub mod lifecycle;

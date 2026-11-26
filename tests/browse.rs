@@ -179,3 +179,16 @@ fn unnamed_registry_value_is_read_only_without_losing_its_empty_text() {
     assert_eq!(value.entries().unwrap(), vec![""]);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn preview_expands_the_full_entry_from_the_selected_scope() {
+    use environment_variable_manager::entry_expansion::Builtins;
+
+    let path = directory("preview-scope");
+    let app = Application::open(&Fixture, &path);
+    let builtins = Builtins::default();
+    let user = app.expanded_entry(Scope::User, r"pre%pAtH%\bin", &builtins);
+    assert_eq!(user.text, r"pre a;;b,b;%SystemRoot%; a;\bin");
+    assert!(user.incomplete);
+    std::fs::remove_dir_all(path).unwrap();
+}
