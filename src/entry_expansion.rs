@@ -1,6 +1,13 @@
 //! Read-only expansion of a value entry against saved variables.
 
 use crate::{same_name, Application, Scope, Variable};
+use std::ptr::null_mut;
+use windows_sys::Win32::{
+    Foundation::MAX_PATH,
+    Globalization::lstrlenW,
+    System::{Com::CoTaskMemFree, SystemInformation::GetSystemWindowsDirectoryW},
+    UI::Shell::{FOLDERID_Profile, SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY},
+};
 
 const MAX_DEPTH: usize = 32;
 const MAX_REFERENCES: usize = 2048;
@@ -18,6 +25,11 @@ impl Builtins {
             system_root,
             user_profile,
         }
+    }
+
+    /// Read the Windows installation and the main process user's profile paths.
+    pub fn windows() -> Self {
+        Self::new(system_windows_directory(), current_user_profile())
     }
 
     fn get(&self, name: &str) -> Option<&str> {
@@ -161,4 +173,47 @@ impl Expansion<'_> {
         self.output.push_str(text);
         Ok(())
     }
+}
+
+fn system_windows_directory() -> Option<String> {
+    let mut buffer = vec![0u16; MAX_PATH as usize];
+    let mut length =
+        unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) } as usize;
+    if length >= buffer.len() {
+        buffer.resize(length + 1, 0);
+        length = unsafe { GetSystemWindowsDirectoryW(buffer.as_mut_ptr(), buffer.len() as u32) }
+            as usize;
+    }
+
+    if length == 0 || length >= buffer.len() {
+        return None;
+    }
+    String::from_utf16(&buffer[..length]).ok()
+}
+
+fn current_user_profile() -> Option<String> {
+    let mut path = null_mut();
+    // A null token retrieves the current user's known folder. The desktop calls
+    // this in the main process, independently of the elevated Save helper.
+    let result = unsafe {
+        SHGetKnownFolderPath(
+            &FOLDERID_Profile,
+            KF_FLAG_DONT_VERIFY as u32,
+            null_mut(),
+            &mut path,
+        )
+    };
+    let profile = if result >= 0 && !path.is_null() {
+        // The known-folder API returns a NUL-terminated UTF-16 path.
+        let length = unsafe { lstrlenW(path) } as usize;
+        let units = unsafe { std::slice::from_raw_parts(path, length) };
+        String::from_utf16(units)
+            .ok()
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+    // The API assigns ownership even on failure. Freeing a null pointer is valid.
+    unsafe { CoTaskMemFree(path.cast()) };
+    profile
 }

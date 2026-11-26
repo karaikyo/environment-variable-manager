@@ -192,3 +192,28 @@ fn preview_expands_the_full_entry_from_the_selected_scope() {
     assert!(user.incomplete);
     std::fs::remove_dir_all(path).unwrap();
 }
+
+#[test]
+fn builtins_read_windows_paths_for_the_current_user() {
+    use environment_variable_manager::entry_expansion::Builtins;
+    use std::path::Path;
+
+    let path = directory("preview-windows-paths");
+    let app = Application::open(&Empty, &path);
+    let builtins = Builtins::windows();
+    let windows = app.expanded_entry(Scope::System, r"%SystemRoot%\System32", &builtins);
+    assert!(!windows.incomplete, "{windows:?}");
+    assert!(Path::new(&windows.text).is_absolute());
+    assert!(Path::new(&windows.text).is_dir());
+
+    let profile = app.expanded_entry(Scope::User, "%USERPROFILE%", &builtins);
+    assert!(!profile.incomplete, "{profile:?}");
+    assert!(Path::new(&profile.text).is_absolute());
+    assert!(Path::new(&profile.text).is_dir());
+    assert_eq!(
+        app.expanded_entry(Scope::System, "%userprofile%", &builtins),
+        profile
+    );
+    assert!(app.browse("", None).is_empty());
+    std::fs::remove_dir_all(path).unwrap();
+}
