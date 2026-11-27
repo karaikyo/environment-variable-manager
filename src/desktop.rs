@@ -201,6 +201,7 @@ struct WindowState {
     controls: &'static CommonControls,
     entry_label: HWND,
     entry: HWND,
+    editor_label: HWND,
     editor: HWND,
     status: HWND,
     buttons: Vec<HWND>,
@@ -265,6 +266,7 @@ impl WindowState {
             controls,
             entry_label: null_mut(),
             entry: null_mut(),
+            editor_label: null_mut(),
             editor: null_mut(),
             status: null_mut(),
             buttons: Vec::new(),
@@ -438,11 +440,15 @@ impl WindowState {
             WS_EX_CLIENTEDGE,
             ENTRY,
         );
+        // Native UI Automation names an edit control from its preceding static sibling.
+        self.editor_label = child(parent, "STATIC", "Raw entry value", 0, 0, 0);
+        SetWindowPos(self.editor_label, HWND_TOP, 0, 0, 0, 0, SWP_NOACTIVATE);
         self.editor = child(
             parent,
             "EDIT",
             "",
-            WS_BORDER
+            WS_TABSTOP
+                | WS_BORDER
                 | ES_MULTILINE as u32
                 | ES_WANTRETURN as u32
                 | ES_AUTOVSCROLL as u32
@@ -450,6 +456,7 @@ impl WindowState {
             0,
             INLINE_EDITOR,
         );
+        ShowWindow(self.editor_label, SW_HIDE);
         ShowWindow(self.editor, SW_HIDE);
         SendMessageW(
             self.editor,
@@ -1053,6 +1060,15 @@ impl WindowState {
         } else {
             SetWindowTextW(self.detail, wide("No matching variable selected").as_ptr());
         }
+        if self.row_edit.is_some()
+            && selected.is_some_and(|(scope, name)| !self.editable(*scope, name))
+        {
+            let focused = GetFocus() == self.editor;
+            self.hide_editor();
+            if focused {
+                SetFocus(self.entries);
+            }
+        }
         let next_entries = next_entries.unwrap_or_default();
         if !preserve_entry || self.entry_values != next_entries {
             let had_entries = !self.entry_values.is_empty();
@@ -1099,13 +1115,13 @@ impl WindowState {
         if let Some((index, entry)) = selected_index(self.entries)
             .and_then(|index| self.entry_values.get(index).map(|entry| (index, entry)))
         {
-            let Some((scope, _)) = self.selected() else {
+            let Some((scope, name)) = self.selected() else {
                 return;
             };
             let Some(saved) = &self.saved_preview else {
                 return;
             };
-            let preview = saved.expanded_entry(scope, entry, &self.builtins);
+            let preview = saved.expanded_entry(scope, Some(&name), entry, &self.builtins);
             let state = if preview.limit_reached {
                 " (expansion limit reached)"
             } else if preview.incomplete {
@@ -1130,8 +1146,10 @@ impl WindowState {
     }
     fn editable(&self, scope: Scope, name: &str) -> bool {
         self.app.as_ref().is_some_and(|app| {
-            app.select(scope, name).is_some_and(|v| !v.read_only())
-                || app.draft(scope, name).is_some()
+            app.select(scope, name).map_or_else(
+                || app.draft(scope, name).is_some(),
+                |value| !value.read_only(),
+            )
         })
     }
     unsafe fn edit_gate(&self) {
@@ -1373,9 +1391,10 @@ impl WindowState {
                     corners.as_mut_ptr(),
                     2,
                 );
+                ShowWindow(self.editor_label, SW_SHOWNA);
                 SetWindowPos(
                     self.editor,
-                    HWND_TOP,
+                    self.editor_label,
                     corners[0].x,
                     corners[0].y,
                     width,
@@ -1394,6 +1413,7 @@ impl WindowState {
     }
     unsafe fn hide_editor(&mut self) {
         if self.row_edit.take().is_some() {
+            ShowWindow(self.editor_label, SW_HIDE);
             ShowWindow(self.editor, SW_HIDE);
         }
     }
@@ -1403,6 +1423,7 @@ impl WindowState {
     }
     unsafe fn cancel_row(&mut self) {
         if let Some(edit) = self.row_edit.take() {
+            ShowWindow(self.editor_label, SW_HIDE);
             ShowWindow(self.editor, SW_HIDE);
             self.set_entry_text(edit.scope, &edit.name, edit.index, edit.original);
             if !edit.had_draft {

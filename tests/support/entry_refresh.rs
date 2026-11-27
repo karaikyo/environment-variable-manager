@@ -273,6 +273,17 @@ fn observation_child() {
                 0
             );
             let point = ((cell.top + cell.bottom) as isize / 2) << 16 | (cell.left + 5) as isize;
+            let editor = GetDlgItem(window, 114);
+            let header = SendMessageW(entries, LVM_GETHEADER, 0, 0) as HWND;
+            let mut client = RECT::default();
+            GetClientRect(entries, &mut client);
+            let blank = ((client.bottom - 2) as isize) << 16 | 5;
+            assert!(client.bottom - 2 > value_cell(entries, 2).bottom);
+            for (target, position) in [(header, (5 << 16) | 5), (entries, blank)] {
+                PostMessageW(target, WM_LBUTTONUP, 0, position);
+                SendMessageW(target, WM_LBUTTONDBLCLK, 1, position);
+                assert_eq!(IsWindowVisible(editor), 0);
+            }
             PostMessageW(entries, WM_LBUTTONDOWN, 1, point);
             PostMessageW(entries, WM_LBUTTONUP, 0, point);
             wait(|| text(preview) == "second");
@@ -287,12 +298,21 @@ fn observation_child() {
             wait(|| IsWindowVisible(GetDlgItem(window, 114)) != 0);
             let editor = GetDlgItem(window, 114);
             assert_eq!(text(editor), "second");
+            assert_eq!(editor_accessible_name(editor), "Raw entry value");
             let cancelled: Vec<u16> = "cancel this".encode_utf16().chain(Some(0)).collect();
             SendMessageW(editor, EM_REPLACESEL, 1, cancelled.as_ptr() as isize);
             assert_eq!(text(preview), "cancel this");
             PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE as usize, 0);
             wait(|| IsWindowVisible(editor) == 0);
             assert_eq!(text(preview), "second");
+            let row_number = (point & !0xffff) | 5;
+            PostMessageW(entries, WM_LBUTTONDBLCLK, 1, row_number);
+            PostMessageW(entries, WM_LBUTTONUP, 0, row_number);
+            wait(|| IsWindowVisible(editor) != 0);
+            assert_eq!(text(editor), "second");
+            assert_editor_position(entries, editor, 1);
+            PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            wait(|| IsWindowVisible(editor) == 0);
             assert_eq!(IsWindowEnabled(GetDlgItem(window, 110)), 0);
             SendMessageW(window, WM_COMMAND, 109, 0);
             SendMessageW(entries, WM_KEYDOWN, VK_F2 as usize, 0);
@@ -416,6 +436,57 @@ fn observation_child() {
     if let Err(error) = controller.join().unwrap() {
         std::panic::resume_unwind(error);
     }
+}
+
+// Query the native UI Automation client from the fixture controller thread.
+// The two partial vtables follow IUIAutomation and IUIAutomationElement in UIAutomationClient.h.
+unsafe fn editor_accessible_name(editor: HWND) -> String {
+    use std::{
+        ffi::c_void,
+        ptr::{null, null_mut},
+    };
+    use windows_sys::{
+        core::{BSTR, GUID},
+        Win32::{System::Com::*, UI::Accessibility::CUIAutomation},
+    };
+    type Interface = *mut *const usize;
+    type Release = unsafe extern "system" fn(Interface) -> u32;
+    type ElementFromHandle = unsafe extern "system" fn(Interface, HWND, *mut Interface) -> i32;
+    type CurrentName = unsafe extern "system" fn(Interface, *mut BSTR) -> i32;
+    let iid = GUID::from_u128(0x30cbe57d_d9d0_452a_ab13_7ac5ac4825ee);
+    assert!(CoInitializeEx(null(), COINIT_MULTITHREADED as u32) >= 0);
+    let mut client: *mut c_void = null_mut();
+    assert!(
+        CoCreateInstance(
+            &CUIAutomation,
+            null_mut(),
+            CLSCTX_INPROC_SERVER,
+            &iid,
+            &mut client
+        ) >= 0
+    );
+    let client = client as Interface;
+    let from_handle: ElementFromHandle = std::mem::transmute(*(*client).add(6));
+    let mut element = null_mut();
+    assert!(from_handle(client, editor, &mut element) >= 0);
+    let current_name: CurrentName = std::mem::transmute(*(*element).add(23));
+    let mut name: BSTR = null();
+    assert!(current_name(element, &mut name) >= 0);
+    let value = if name.is_null() {
+        String::new()
+    } else {
+        String::from_utf16_lossy(std::slice::from_raw_parts(
+            name,
+            SysStringLen(name) as usize,
+        ))
+    };
+    SysFreeString(name);
+    for object in [element, client] {
+        let release: Release = std::mem::transmute(*(*object).add(2));
+        release(object);
+    }
+    CoUninitialize();
+    value
 }
 
 unsafe fn value_cell(entries: HWND, row: usize) -> RECT {
@@ -772,6 +843,63 @@ fn preview_child() {
             wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
             select(entries, 2);
             assert_eq!(text(preview), "row-2");
+            start_row(2);
+            replace("retained draft");
+            {
+                let mut values = observed.saved.lock().unwrap();
+                let value = values.iter_mut().find(|v| v.name == "ScrollRows").unwrap();
+                value.registry_type = 3;
+                value.bytes = vec![0xca, 0xfe];
+            }
+            observed.read_pause.store(1, Ordering::SeqCst);
+            SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
+            wait(|| observed.read_pause.load(Ordering::SeqCst) == 2);
+            observed.read_pause.store(0, Ordering::SeqCst);
+            wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
+            wait(|| {
+                let mut child = GetWindow(window, GW_CHILD);
+                while !child.is_null() {
+                    let detail = text(child);
+                    if detail.contains("registry type 3") && detail.contains("Conflict") {
+                        return IsWindowEnabled(search) != 0;
+                    }
+                    child = GetWindow(child, GW_HWNDNEXT);
+                }
+                false
+            });
+            assert_eq!(text(preview), "retained draft");
+            assert_eq!(IsWindowEnabled(save), 0);
+            assert_eq!(
+                IsWindowEnabled(GetDlgItem(window, 106)),
+                0,
+                "binary value cannot add an entry"
+            );
+            assert_eq!(IsWindowVisible(editor), 0);
+            SendMessageW(entries, WM_KEYDOWN, VK_F2 as usize, 0);
+            assert_eq!(
+                IsWindowVisible(editor),
+                0,
+                "binary value cannot start a row edit"
+            );
+            SendMessageW(window, WM_COMMAND, 111, 0);
+            wait(|| text(preview) == "CA FE");
+            observed.saved.lock().unwrap().push(Variable::text(
+                Scope::User,
+                "PATH",
+                r"C:\Tools;%PATH%",
+                true,
+            ));
+            SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
+            wait(|| SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0) == 4);
+            select(variables, 0);
+            start_row(0);
+            replace("%Dependency%");
+            assert_eq!(text(preview), r"D:\Next;D:\Other");
+            finish(VK_ESCAPE);
+            select(variables, 1);
+            select(entries, 1);
+            assert_eq!(text(preview), "%PATH%");
+            assert!(text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
         });
         observed.read_pause.store(0, Ordering::SeqCst);
         SendMessageW(window, WM_COMMAND, 151, 0);

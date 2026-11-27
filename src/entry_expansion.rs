@@ -54,7 +54,8 @@ pub struct Preview {
 impl Application {
     /// Expand a raw value entry for display using the latest observed saved values.
     pub fn expanded_entry(&self, scope: Scope, raw: &str, builtins: &Builtins) -> Preview {
-        self.preview_snapshot().expanded_entry(scope, raw, builtins)
+        self.preview_snapshot()
+            .expanded_entry(scope, None, raw, builtins)
     }
 
     pub(crate) fn preview_snapshot(&self) -> SavedEntryPreview {
@@ -73,7 +74,13 @@ pub(crate) struct SavedEntryPreview {
     system_unavailable: bool,
 }
 impl SavedEntryPreview {
-    pub(crate) fn expanded_entry(&self, scope: Scope, raw: &str, builtins: &Builtins) -> Preview {
+    pub(crate) fn expanded_entry(
+        &self,
+        scope: Scope,
+        owner: Option<&str>,
+        raw: &str,
+        builtins: &Builtins,
+    ) -> Preview {
         if !raw.contains('%') {
             return Preview {
                 text: raw.to_owned(),
@@ -86,6 +93,8 @@ impl SavedEntryPreview {
             scope,
             builtins,
             active: Vec::new(),
+            owner,
+            owner_cycle: false,
             remaining_references: MAX_REFERENCES,
             remaining_input_bytes: MAX_INPUT_BYTES,
             output: String::new(),
@@ -113,6 +122,8 @@ struct Expansion<'a> {
     scope: Scope,
     builtins: &'a Builtins,
     active: Vec<String>,
+    owner: Option<&'a str>,
+    owner_cycle: bool,
     remaining_references: usize,
     remaining_input_bytes: usize,
     output: String,
@@ -146,6 +157,9 @@ impl Expansion<'_> {
             .checked_sub(1)
             .ok_or(LimitReached)?;
         if self.active.iter().any(|active| same_name(active, name)) {
+            if self.owner.is_some_and(|owner| same_name(owner, name)) {
+                self.owner_cycle = true;
+            }
             return self.leave_literal(token);
         }
 
@@ -171,9 +185,18 @@ impl Expansion<'_> {
                     return Err(LimitReached);
                 }
                 self.active.push(name.to_owned());
+                let start = self.output.len();
                 let result = self.expand(&raw);
                 self.active.pop();
-                result
+                result?;
+                // A reference back to the selected variable stands for its whole
+                // saved value. Keep the original token if that value recurses.
+                if self.owner_cycle && self.owner.is_some_and(|owner| same_name(owner, name)) {
+                    self.owner_cycle = false;
+                    self.output.truncate(start);
+                    return self.leave_literal(token);
+                }
+                Ok(())
             }
             Ok(None) => match self.builtins.get(name) {
                 Some(path) => self.push(path),

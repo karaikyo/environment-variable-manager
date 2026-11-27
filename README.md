@@ -20,7 +20,8 @@ appended. The preview is read-only and copyable.
 Double-click a row or press **F2** on the selected row to edit its raw text.
 **Enter** finishes the edit in the draft and **Esc** cancels the current row edit.
 Use **Save** to apply the selected draft or **Discard** to reload the saved value.
-Navigation and the tray preserve unsaved drafts. System writes request
+You can create and delete variables. Editing preserves their plain or expandable
+registry type. Navigation and the tray preserve unsaved drafts. System writes request
 same-account administrator consent through a short-lived helper.
 
 History records app-made edits and observed persistent external changes. It is an
