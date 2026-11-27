@@ -21,7 +21,10 @@ use windows_sys::Win32::{
     UI::{
         Controls::*,
         HiDpi::*,
-        Input::KeyboardAndMouse::{EnableWindow, SetFocus},
+        Input::KeyboardAndMouse::{
+            EnableWindow, GetFocus, GetKeyState, SetFocus, VK_ESCAPE, VK_F2, VK_RETURN, VK_SHIFT,
+            VK_TAB,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -39,6 +42,7 @@ const SAVE: usize = 110;
 const DISCARD: usize = 111;
 const HISTORY: usize = 112;
 const REFRESH: usize = 113;
+const INLINE_EDITOR: usize = 114;
 const NEW_NAME: usize = 130;
 const NEW: usize = 131;
 const EXPAND: usize = 132;
@@ -121,6 +125,14 @@ fn scope_name(scope: Scope) -> &'static str {
     }
 }
 
+struct RowEdit {
+    scope: Scope,
+    name: String,
+    index: usize,
+    original: String,
+    initial_text: String,
+}
+
 struct WindowState {
     lifecycle: Lifecycle,
     tray: Option<Tray>,
@@ -137,7 +149,7 @@ struct WindowState {
     visible: Vec<(Scope, String)>,
     entry_values: Vec<String>,
     filling: bool,
-    restore_entry_focus: bool,
+    row_edit: Option<RowEdit>,
     discard_reload: bool,
     dpi: u32,
     font: HFONT,
@@ -157,6 +169,7 @@ struct WindowState {
     entries: HWND,
     entry_label: HWND,
     entry: HWND,
+    editor: HWND,
     status: HWND,
     buttons: Vec<HWND>,
     checker: UpdateChecker,
@@ -190,7 +203,7 @@ impl WindowState {
             visible: Vec::new(),
             entry_values: Vec::new(),
             filling: false,
-            restore_entry_focus: false,
+            row_edit: None,
             discard_reload: false,
             dpi: 96,
             font: null_mut(),
@@ -210,6 +223,7 @@ impl WindowState {
             entries: null_mut(),
             entry_label: null_mut(),
             entry: null_mut(),
+            editor: null_mut(),
             status: null_mut(),
             buttons: Vec::new(),
             checker,
@@ -341,7 +355,7 @@ impl WindowState {
             parent,
             "SysListView32",
             "Value entries in stored order",
-            WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+            WS_TABSTOP | WS_CLIPSIBLINGS | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
             WS_EX_CLIENTEDGE,
             ENTRIES,
         );
@@ -349,7 +363,14 @@ impl WindowState {
             self.entries,
             &["Entry", "Value (line breaks shown as \\r and \\n)"],
         );
-        self.entry_label = child(parent, "STATIC", "Selected &entry — exact text", 0, 0, 0);
+        self.entry_label = child(
+            parent,
+            "STATIC",
+            "Select a value &entry to preview",
+            0,
+            0,
+            0,
+        );
         self.entry = child(
             parent,
             "EDIT",
@@ -365,8 +386,21 @@ impl WindowState {
             WS_EX_CLIENTEDGE,
             ENTRY,
         );
+        self.editor = child(
+            parent,
+            "EDIT",
+            "",
+            WS_BORDER
+                | ES_MULTILINE as u32
+                | ES_WANTRETURN as u32
+                | ES_AUTOVSCROLL as u32
+                | ES_AUTOHSCROLL as u32,
+            0,
+            INLINE_EDITOR,
+        );
+        ShowWindow(self.editor, SW_HIDE);
         SendMessageW(
-            self.entry,
+            self.editor,
             EM_SETLIMITTEXT,
             crate::MAX_VALUE_BYTES / 2 - 1,
             0,
@@ -470,6 +504,7 @@ impl WindowState {
             self.entries,
             self.entry_label,
             self.entry,
+            self.editor,
             self.status,
             self.update_version,
             self.check_updates,
@@ -485,7 +520,7 @@ impl WindowState {
             DeleteObject(previous);
         }
     }
-    unsafe fn layout(&self, parent: HWND) {
+    unsafe fn layout(&mut self, parent: HWND) {
         let mut rect = RECT::default();
         GetClientRect(parent, &mut rect);
         let scale = |n: i32| n * self.dpi as i32 / 96;
@@ -672,6 +707,7 @@ impl WindowState {
             1,
             (right_w - scale(80)).max(80) as isize,
         );
+        self.align_editor();
     }
     unsafe fn loaded(&mut self, parent: HWND) {
         crate::history_window::workers_settled();
@@ -700,7 +736,7 @@ impl WindowState {
                 EnableWindow(self.startup, 1);
                 let preserve_entry = !std::mem::take(&mut self.discard_reload);
                 self.populate_entries(preserve_entry);
-                EnableWindow(self.entry, 1);
+                SendMessageW(self.editor, EM_SETREADONLY, 0, 0);
                 for hwnd in [self.search, self.filter, self.variables] {
                     EnableWindow(hwnd, 1);
                 }
@@ -760,24 +796,7 @@ impl WindowState {
         let Some(app) = &self.app else {
             return;
         };
-        let selected = selected_index(self.variables)
-            .and_then(|i| self.visible.get(i))
-            .cloned();
-        let entry_index = preserve_entry
-            .then(|| selected_index(self.entries))
-            .flatten();
-        let previous_entries = self.entry_values.clone();
-        let (mut selection_start, mut selection_end) = (0u32, 0u32);
-        SendMessageW(
-            self.entry,
-            EM_GETSEL,
-            &mut selection_start as *mut _ as usize,
-            &mut selection_end as *mut _ as isize,
-        );
-        let first_line = SendMessageW(self.entry, EM_GETFIRSTVISIBLELINE, 0, 0);
-        let restore_focus = self.restore_entry_focus
-            || windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.entry;
-        self.restore_entry_focus = false;
+        let selected = self.selected();
         let filter = match SendMessageW(self.filter, CB_GETCURSEL, 0, 0) {
             1 => Some(Scope::User),
             2 => Some(Scope::System),
@@ -874,53 +893,14 @@ impl WindowState {
             },
         });
         SetWindowTextW(self.status, wide(&lines.join("\r\n")).as_ptr());
-        self.show_variable();
-        if preserve_entry
-            && selected.is_some()
-            && selected == self.selected()
-            && !self.entry_values.is_empty()
-        {
-            if let Some(index) = entry_index.filter(|_| previous_entries == self.entry_values) {
-                // Observation does not change an unchanged editor's target or caret.
-                self.filling = true;
-                select_row(self.entries, index);
-                self.filling = false;
-                self.show_entry();
-                SendMessageW(
-                    self.entry,
-                    EM_SETSEL,
-                    selection_start as usize,
-                    selection_end as isize,
-                );
-                let current_line = SendMessageW(self.entry, EM_GETFIRSTVISIBLELINE, 0, 0);
-                SendMessageW(self.entry, EM_LINESCROLL, 0, first_line - current_line);
-                if restore_focus && GetForegroundWindow() == GetParent(self.entry) {
-                    SetFocus(self.entry);
-                }
-            } else {
-                // A changed snapshot cannot safely identify an old entry by row number.
-                let item = LVITEMW {
-                    stateMask: LVIS_SELECTED | LVIS_FOCUSED,
-                    ..Default::default()
-                };
-                self.filling = true;
-                SendMessageW(
-                    self.entries,
-                    LVM_SETITEMSTATE,
-                    usize::MAX,
-                    &item as *const _ as isize,
-                );
-                SetWindowTextW(self.entry, wide("").as_ptr());
-                SetWindowTextW(
-                    self.entry_label,
-                    wide("Entries changed; select an entry to continue").as_ptr(),
-                );
-                self.filling = false;
-            }
-            self.edit_gate();
-        }
+        let same_variable = selected.as_ref().zip(self.selected()).is_some_and(
+            |((scope, name), (current_scope, current_name))| {
+                *scope == current_scope && crate::same_name(name, &current_name)
+            },
+        );
+        self.show_variable(preserve_entry && same_variable);
     }
-    unsafe fn show_variable(&mut self) {
+    unsafe fn show_variable(&mut self, preserve_entry: bool) {
         let selected = self.selected();
         if let Some(app) = &mut self.app {
             if app.delete_confirmation().is_some_and(|value| {
@@ -931,15 +911,9 @@ impl WindowState {
                 app.cancel_delete();
             }
         }
-        self.filling = true;
-        SendMessageW(self.entries, LVM_DELETEALLITEMS, 0, 0);
-        self.entry_values.clear();
-        SetWindowTextW(self.entry, wide("").as_ptr());
-        SetWindowTextW(
-            self.entry_label,
-            wide("Selected &entry — exact text").as_ptr(),
-        );
-        let selected = selected_index(self.variables).and_then(|i| self.visible.get(i));
+        let mut next_entries = None;
+        let mut raw_bytes = None;
+        let selected = selected.as_ref();
         if let (Some(app), Some((scope, name))) = (&self.app, selected) {
             if let Some(value) = app.select(*scope, name).cloned().or_else(|| {
                 app.draft(*scope, name).map(|d| {
@@ -988,56 +962,67 @@ impl WindowState {
                     title
                 };
                 SetWindowTextW(self.detail, wide(&title).as_ptr());
-                if let Some(entries) = app
+                next_entries = app
                     .draft(*scope, name)
                     .map(|d| d.entries.clone())
-                    .or_else(|| value.entries())
-                {
-                    self.entry_values = entries;
-                    for (i, entry) in self.entry_values.iter().enumerate() {
-                        let preview = if entry.is_empty() {
-                            "(empty entry)".into()
-                        } else {
-                            entry.replace('\r', "\\r").replace('\n', "\\n")
-                        };
-                        insert_row(self.entries, i, &[(i + 1).to_string(), preview]);
-                    }
-                    select_row(self.entries, 0);
-                } else {
-                    SetWindowTextW(
-                        self.entry_label,
-                        wide("Raw registry bytes (hexadecimal) — read-only").as_ptr(),
+                    .or_else(|| value.entries());
+                if next_entries.is_none() {
+                    raw_bytes = Some(
+                        value
+                            .bytes
+                            .iter()
+                            .map(|b| format!("{b:02X}"))
+                            .collect::<Vec<_>>()
+                            .join(" "),
                     );
-                    let bytes = value
-                        .bytes
-                        .iter()
-                        .map(|b| format!("{b:02X}"))
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    SetWindowTextW(self.entry, wide(&bytes).as_ptr());
                 }
             }
         } else {
             SetWindowTextW(self.detail, wide("No matching variable selected").as_ptr());
         }
-        self.filling = false;
-        self.show_entry();
+        let next_entries = next_entries.unwrap_or_default();
+        if !preserve_entry || self.entry_values != next_entries {
+            let had_entries = !self.entry_values.is_empty();
+            self.hide_editor();
+            self.filling = true;
+            SendMessageW(self.entries, LVM_DELETEALLITEMS, 0, 0);
+            self.entry_values = next_entries;
+            for (i, entry) in self.entry_values.iter().enumerate() {
+                insert_row(
+                    self.entries,
+                    i,
+                    &[(i + 1).to_string(), entry_preview(entry)],
+                );
+            }
+            if !self.entry_values.is_empty() && (!preserve_entry || !had_entries) {
+                select_row(self.entries, 0);
+            }
+            self.filling = false;
+        }
+        if let Some(bytes) = raw_bytes {
+            self.render_preview("Raw registry bytes (hexadecimal) — read-only", &bytes);
+        } else {
+            self.show_entry();
+        }
+        self.align_editor();
         self.edit_gate();
     }
+    unsafe fn render_preview(&self, label: &str, value: &str) {
+        SetWindowTextW(self.entry_label, wide(label).as_ptr());
+        if window_text(self.entry) != value {
+            SetWindowTextW(self.entry, wide(value).as_ptr());
+        }
+    }
     unsafe fn show_entry(&self) {
-        if let Some(index) = selected_index(self.entries) {
-            if let Some(entry) = self.entry_values.get(index) {
-                SetWindowTextW(
-                    self.entry_label,
-                    wide(&format!(
-                        "Selected &entry {} — exact text ({} characters)",
-                        index + 1,
-                        entry.chars().count()
-                    ))
-                    .as_ptr(),
-                );
-                SetWindowTextW(self.entry, wide(entry).as_ptr());
-            }
+        if let Some((index, entry)) = selected_index(self.entries)
+            .and_then(|index| self.entry_values.get(index).map(|entry| (index, entry)))
+        {
+            self.render_preview(
+                &format!("Selected &entry — expanded value (row {})", index + 1),
+                entry,
+            );
+        } else {
+            self.render_preview("Select a value &entry to preview", "");
         }
     }
     fn selected(&self) -> Option<(Scope, String)> {
@@ -1047,13 +1032,16 @@ impl WindowState {
                 .cloned()
         }
     }
+    fn editable(&self, scope: Scope, name: &str) -> bool {
+        self.app.as_ref().is_some_and(|app| {
+            app.select(scope, name).is_some_and(|v| !v.read_only())
+                || app.draft(scope, name).is_some()
+        })
+    }
     unsafe fn edit_gate(&self) {
-        let editable = self.selected().is_some_and(|(scope, name)| {
-            self.app.as_ref().is_some_and(|app| {
-                app.select(scope, &name).is_some_and(|v| !v.read_only())
-                    || app.draft(scope, &name).is_some_and(|d| d.base.is_none())
-            })
-        });
+        let editable = self
+            .selected()
+            .is_some_and(|(scope, name)| self.editable(scope, &name));
         let new_draft = self
             .selected()
             .and_then(|(scope, name)| self.app.as_ref().and_then(|app| app.draft(scope, &name)))
@@ -1114,12 +1102,6 @@ impl WindowState {
                     .is_some_and(|app| app.storage_error().is_none())) as i32,
         );
         let entry_selected = selected_index(self.entries).is_some();
-        SendMessageW(
-            self.entry,
-            EM_SETREADONLY,
-            (!editable || !entry_selected) as usize,
-            0,
-        );
         for (i, hwnd) in self.buttons.iter().enumerate() {
             let enabled = match i {
                 0 => editable,
@@ -1138,7 +1120,7 @@ impl WindowState {
         // Navigation can refresh this gate while the inline Exit choice is open.
         if self.lifecycle.confirming() {
             for control in [
-                self.entry,
+                self.editor,
                 self.new_name,
                 self.new_button,
                 self.expand,
@@ -1220,36 +1202,179 @@ impl WindowState {
             }
         }
     }
-    unsafe fn edited(&mut self) {
-        if self.filling {
-            return;
-        }
-        let Some(index) = selected_index(self.entries) else {
-            return;
-        };
+    unsafe fn start_row(&mut self, index: usize) {
         let Some((scope, name)) = self.selected() else {
             return;
         };
-        let text = window_text(self.entry);
-        if self.entry_values.get(index) == Some(&text) {
+        if self.lifecycle.confirming() || !self.editable(scope, &name) {
             return;
         }
-        self.entry_values[index] = text;
-        if let Some(app) = &mut self.app {
-            match app.edit_entries(scope, &name, self.entry_values.clone()) {
-                Ok(()) => {
-                    let message = app.draft(scope, &name).and_then(|draft| draft.validation_error()).unwrap_or(
-                        "Unsaved draft. Save applies directly; Discard reloads this variable only."
-                    );
-                    SetWindowTextW(self.status, wide(message).as_ptr());
-                }
-                Err(error) => {
-                    SetWindowTextW(self.status, wide(&error).as_ptr());
-                }
+        self.finish_row();
+        let Some(original) = self.entry_values.get(index).cloned() else {
+            return;
+        };
+        self.filling = true;
+        select_row(self.entries, index);
+        SendMessageW(self.entries, LVM_ENSUREVISIBLE, index, 0);
+        SetWindowTextW(self.editor, wide(&original).as_ptr());
+        self.row_edit = Some(RowEdit {
+            scope,
+            name,
+            index,
+            original,
+            initial_text: window_text(self.editor),
+        });
+        self.filling = false;
+        if self.align_editor() {
+            SendMessageW(self.editor, EM_SETSEL, 0, -1);
+            SetFocus(self.editor);
+        }
+        self.show_entry();
+        self.edit_gate();
+    }
+    unsafe fn align_editor(&mut self) -> bool {
+        let Some(edit) = &self.row_edit else {
+            return false;
+        };
+        let mut cell = RECT {
+            left: LVIR_BOUNDS as i32,
+            top: 1,
+            ..Default::default()
+        };
+        let mut client = RECT::default();
+        GetClientRect(self.entries, &mut client);
+        let header = SendMessageW(self.entries, LVM_GETHEADER, 0, 0) as HWND;
+        let mut heading = RECT::default();
+        GetClientRect(header, &mut heading);
+        if SendMessageW(
+            self.entries,
+            LVM_GETSUBITEMRECT,
+            edit.index,
+            &mut cell as *mut _ as isize,
+        ) != 0
+        {
+            let mut corners = [
+                POINT {
+                    x: cell.left.max(0),
+                    y: cell.top.max(heading.bottom),
+                },
+                POINT {
+                    x: cell.right.min(client.right),
+                    y: cell.bottom.min(client.bottom),
+                },
+            ];
+            let width = corners[1].x - corners[0].x;
+            let height = corners[1].y - corners[0].y;
+            if width > 0 && height > 0 {
+                MapWindowPoints(
+                    self.entries,
+                    GetParent(self.editor),
+                    corners.as_mut_ptr(),
+                    2,
+                );
+                SetWindowPos(
+                    self.editor,
+                    HWND_TOP,
+                    corners[0].x,
+                    corners[0].y,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                return true;
             }
         }
-        let preview = entry_preview(&self.entry_values[index]);
-        let mut text = wide(&preview);
+        let focused = GetFocus() == self.editor;
+        self.finish_row();
+        if focused {
+            SetFocus(self.entries);
+        }
+        false
+    }
+    unsafe fn hide_editor(&mut self) {
+        if self.row_edit.take().is_some() {
+            ShowWindow(self.editor, SW_HIDE);
+        }
+    }
+    unsafe fn finish_row(&mut self) {
+        self.edited();
+        self.hide_editor();
+    }
+    unsafe fn cancel_row(&mut self) {
+        if let Some(edit) = self.row_edit.take() {
+            ShowWindow(self.editor, SW_HIDE);
+            self.set_entry_text(edit.scope, &edit.name, edit.index, edit.original);
+        }
+    }
+    unsafe fn inline_key(&mut self, parent: HWND, message: &MSG) -> bool {
+        if message.hwnd != self.editor || message.message != WM_KEYDOWN || self.row_edit.is_none() {
+            return false;
+        }
+        let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        match message.wParam as u16 {
+            VK_ESCAPE => {
+                if self.app.is_some() {
+                    self.cancel_row();
+                    SetFocus(self.entries);
+                }
+            }
+            VK_RETURN if shift => {
+                if self.app.is_some() {
+                    SendMessageW(
+                        self.editor,
+                        EM_REPLACESEL,
+                        1,
+                        wide("\r\n").as_ptr() as isize,
+                    );
+                    self.edited();
+                }
+            }
+            VK_RETURN => {
+                self.finish_row();
+                SetFocus(self.entries);
+            }
+            VK_TAB => {
+                self.finish_row();
+                SetFocus(GetNextDlgTabItem(parent, self.entries, shift as i32));
+            }
+            _ => return false,
+        }
+        true
+    }
+    unsafe fn edited(&mut self) {
+        if self.filling || self.app.is_none() {
+            return;
+        }
+        let Some(edit) = &self.row_edit else { return };
+        let text = window_text(self.editor);
+        let raw = if text == edit.initial_text {
+            edit.original.clone()
+        } else {
+            text
+        };
+        self.set_entry_text(edit.scope, &edit.name.clone(), edit.index, raw);
+    }
+    unsafe fn set_entry_text(&mut self, scope: Scope, name: &str, index: usize, text: String) {
+        if self.entry_values.get(index).is_none_or(|old| *old == text) {
+            return;
+        }
+        let Some(app) = &mut self.app else { return };
+        let previous = std::mem::replace(&mut self.entry_values[index], text);
+        let message = match app.edit_entries(scope, name, self.entry_values.clone()) {
+            Ok(()) => app
+                .draft(scope, name)
+                .and_then(|draft| draft.validation_error())
+                .unwrap_or(
+                    "Unsaved draft. Save applies directly; Discard reloads this variable only.",
+                )
+                .to_owned(),
+            Err(error) => {
+                self.entry_values[index] = previous;
+                error
+            }
+        };
+        SetWindowTextW(self.status, wide(&message).as_ptr());
+        let mut text = wide(&entry_preview(&self.entry_values[index]));
         let item = LVITEMW {
             iItem: index as i32,
             iSubItem: 1,
@@ -1262,12 +1387,17 @@ impl WindowState {
             index,
             &item as *const _ as isize,
         );
+        self.show_entry();
         self.edit_gate();
     }
     unsafe fn entry_action(&mut self, id: usize) {
+        self.finish_row();
         let Some((scope, name)) = self.selected() else {
             return;
         };
+        if !self.editable(scope, &name) {
+            return;
+        }
         let mut row = selected_index(self.entries).unwrap_or(0);
         match id {
             ADD => {
@@ -1297,23 +1427,26 @@ impl WindowState {
                 return;
             }
         }
-        self.show_variable();
+        self.show_variable(false);
         self.filling = true;
         select_row(self.entries, row);
         self.filling = false;
         self.show_entry();
-        SetFocus(self.entry);
+        if id == ADD {
+            self.start_row(row);
+        } else {
+            SetFocus(self.entries);
+        }
         SetWindowTextW(
             self.status,
             wide("Unsaved draft. Save applies directly.").as_ptr(),
         );
     }
     unsafe fn refresh(&mut self, kind: RefreshKind) {
+        self.edited();
         let Some(app) = self.app.take() else {
             return;
         };
-        self.restore_entry_focus =
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.entry;
         if let Err(error) = self.sender.try_send(Work::Refresh(app, kind)) {
             let work = match error {
                 std::sync::mpsc::TrySendError::Full(work)
@@ -1327,11 +1460,11 @@ impl WindowState {
             monitor.gap |= !matches!(kind, RefreshKind::Live);
             return;
         }
+        SendMessageW(self.editor, EM_SETREADONLY, 1, 0);
         for hwnd in [
             self.search,
             self.filter,
             self.variables,
-            self.entry,
             self.new_name,
             self.new_button,
             self.expand,
@@ -1346,6 +1479,7 @@ impl WindowState {
         }
     }
     unsafe fn new_variable(&mut self) {
+        self.finish_row();
         let name = window_text(self.new_name);
         let scope = if SendMessageW(self.filter, CB_GETCURSEL, 0, 0) == 2 {
             Scope::System
@@ -1379,7 +1513,8 @@ impl WindowState {
             select_row(self.variables, row);
             self.filling = false;
         }
-        self.show_variable();
+        self.show_variable(false);
+        self.start_row(0);
         SetWindowTextW(
             self.status,
             wide(&format!(
@@ -1393,9 +1528,9 @@ impl WindowState {
             ))
             .as_ptr(),
         );
-        SetFocus(self.entry);
     }
     unsafe fn deletion(&mut self, confirm: bool) {
+        self.finish_row();
         let selected = self.selected();
         let Some(app) = &mut self.app else {
             return;
@@ -1426,6 +1561,11 @@ impl WindowState {
         if id == REFRESH {
             self.refresh(RefreshKind::Recover);
             return;
+        }
+        if id == DISCARD {
+            self.hide_editor();
+        } else {
+            self.finish_row();
         }
         if id == HISTORY {
             if let Some(app) = &self.app {
@@ -1458,8 +1598,6 @@ impl WindowState {
         self.submit(work);
     }
     unsafe fn submit(&mut self, work: Work) {
-        self.restore_entry_focus =
-            windows_sys::Win32::UI::Input::KeyboardAndMouse::GetFocus() == self.entry;
         if let Err(error) = self.sender.try_send(work) {
             self.discard_reload = false;
             let work = match error {
@@ -1480,11 +1618,11 @@ impl WindowState {
             );
             return;
         }
+        SendMessageW(self.editor, EM_SETREADONLY, 1, 0);
         for hwnd in [
             self.search,
             self.filter,
             self.variables,
-            self.entry,
             self.new_name,
             self.new_button,
             self.expand,
@@ -1541,6 +1679,7 @@ impl WindowState {
         }
     }
     unsafe fn close_to_tray(&mut self, parent: HWND) {
+        self.finish_row();
         if self.lifecycle.exit_requested() {
             self.cancel_exit();
         }
@@ -1562,7 +1701,7 @@ impl WindowState {
         ShowWindow(self.confirm_exit, SW_HIDE);
         ShowWindow(self.cancel_exit, SW_HIDE);
         self.edit_gate();
-        EnableWindow(self.entry, self.app.is_some() as i32);
+        EnableWindow(self.editor, self.app.is_some() as i32);
         EnableWindow(self.startup, self.app.is_some() as i32);
         for control in &self.buttons {
             if GetDlgCtrlID(*control) == HISTORY as i32 || GetDlgCtrlID(*control) == REFRESH as i32
@@ -1584,7 +1723,7 @@ impl WindowState {
         ShowWindow(self.cancel_delete, SW_HIDE);
         EnableWindow(self.confirm_exit, self.app.is_some() as i32);
         for control in [
-            self.entry,
+            self.editor,
             self.new_name,
             self.new_button,
             self.expand,
@@ -1630,6 +1769,7 @@ impl WindowState {
         PostQuitMessage(0);
     }
     unsafe fn request_exit(&mut self, parent: HWND) {
+        self.finish_row();
         if self.worker_stopped && self.app.is_none() {
             self.finish_exit(parent);
             return;
@@ -1650,6 +1790,7 @@ impl WindowState {
         }
     }
     unsafe fn startup_setting(&mut self) {
+        self.finish_row();
         let enabled = SendMessageW(self.startup, BM_GETCHECK, 0, 0) == BST_CHECKED as isize;
         let Some(app) = self.app.take() else { return };
         EnableWindow(self.startup, 0);
@@ -1890,8 +2031,12 @@ unsafe extern "system" fn window_proc(
             if id == CONFIRM_DELETE && event == BN_CLICKED as usize {
                 state.action(id);
             }
-            if id == ENTRY && event == EN_CHANGE as usize {
-                state.edited();
+            if id == INLINE_EDITOR {
+                if event == EN_CHANGE as usize {
+                    state.edited();
+                } else if event == EN_KILLFOCUS as usize {
+                    state.finish_row();
+                }
             }
             if (ADD..=DOWN).contains(&id) && event == BN_CLICKED as usize {
                 state.entry_action(id);
@@ -1908,14 +2053,40 @@ unsafe extern "system" fn window_proc(
         }
         WM_NOTIFY => {
             let notification = &*(lparam as *const NMHDR);
-            if !state.filling && notification.code == LVN_ITEMCHANGED {
-                if notification.idFrom == VARIABLES {
-                    state.show_variable();
+            if state.filling {
+                return 0;
+            }
+            match (notification.idFrom, notification.code) {
+                (VARIABLES | ENTRIES, LVN_ITEMCHANGED) => {
+                    let change = &*(lparam as *const NMLISTVIEW);
+                    if (change.uOldState ^ change.uNewState) & LVIS_SELECTED != 0 {
+                        state.finish_row();
+                        if notification.idFrom == VARIABLES {
+                            state.show_variable(false);
+                        } else {
+                            state.show_entry();
+                            state.edit_gate();
+                        }
+                    }
                 }
-                if notification.idFrom == ENTRIES {
-                    state.show_entry();
-                    state.edit_gate();
+                (ENTRIES, NM_DBLCLK) => {
+                    let click = &*(lparam as *const NMITEMACTIVATE);
+                    if click.iSubItem == 1 && click.iItem >= 0 {
+                        state.start_row(click.iItem as usize);
+                    }
                 }
+                (ENTRIES, LVN_KEYDOWN) => {
+                    let key = &*(lparam as *const NMLVKEYDOWN);
+                    if key.wVKey == VK_F2 {
+                        if let Some(index) = selected_index(state.entries) {
+                            state.start_row(index);
+                        }
+                    }
+                }
+                (ENTRIES, LVN_ENDSCROLL) => {
+                    state.align_editor();
+                }
+                _ => {}
             }
             0
         }
@@ -2198,7 +2369,8 @@ pub fn run_with_services(
                     outcome = Err("Native message loop failed".into());
                     break;
                 }
-                if IsDialogMessageW(GetAncestor(message.hwnd, GA_ROOT), &message) == 0 {
+                let handled = state.borrow_mut().inline_key(hwnd, &message);
+                if !handled && IsDialogMessageW(GetAncestor(message.hwnd, GA_ROOT), &message) == 0 {
                     TranslateMessage(&message);
                     DispatchMessageW(&message);
                 }

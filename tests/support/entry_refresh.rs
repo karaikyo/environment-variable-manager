@@ -13,7 +13,11 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
-    UI::{Controls::*, Input::KeyboardAndMouse::IsWindowEnabled, WindowsAndMessaging::*},
+    UI::{
+        Controls::*,
+        Input::KeyboardAndMouse::{IsWindowEnabled, VK_ESCAPE, VK_F2},
+        WindowsAndMessaging::*,
+    },
 };
 
 struct Fixture(Arc<Mutex<String>>);
@@ -206,10 +210,40 @@ fn observation_child() {
         });
         let result = std::panic::catch_unwind(|| {
             let entries = GetDlgItem(window, 104);
-            let editor = GetDlgItem(window, 105);
-            select(entries, 1);
-            // A real entry command moves the row and focuses its editor on the UI thread.
+            let preview = GetDlgItem(window, 105);
+            let mut cell = RECT {
+                left: LVIR_BOUNDS as i32,
+                top: 1,
+                ..Default::default()
+            };
+            assert_ne!(
+                SendMessageW(entries, LVM_GETSUBITEMRECT, 1, &mut cell as *mut _ as isize),
+                0
+            );
+            let point = ((cell.top + cell.bottom) as isize / 2) << 16 | (cell.left + 5) as isize;
+            PostMessageW(entries, WM_LBUTTONDOWN, 1, point);
+            PostMessageW(entries, WM_LBUTTONUP, 0, point);
+            wait(|| text(preview) == "second");
+            assert_ne!(
+                GetWindowLongPtrW(preview, GWL_STYLE) & ES_READONLY as isize,
+                0
+            );
+            let editor = GetDlgItem(window, 114);
+            assert_eq!(IsWindowVisible(editor), 0, "single click only selects");
+            PostMessageW(entries, WM_LBUTTONDBLCLK, 1, point);
+            PostMessageW(entries, WM_LBUTTONUP, 0, point);
+            wait(|| IsWindowVisible(GetDlgItem(window, 114)) != 0);
+            let editor = GetDlgItem(window, 114);
+            assert_eq!(text(editor), "second");
+            let cancelled: Vec<u16> = "cancel this".encode_utf16().chain(Some(0)).collect();
+            SendMessageW(editor, EM_REPLACESEL, 1, cancelled.as_ptr() as isize);
+            assert_eq!(text(preview), "cancel this");
+            PostMessageW(editor, WM_KEYDOWN, VK_ESCAPE as usize, 0);
+            wait(|| IsWindowVisible(editor) == 0);
+            assert_eq!(text(preview), "second");
+            assert_eq!(IsWindowEnabled(GetDlgItem(window, 110)), 0);
             SendMessageW(window, WM_COMMAND, 109, 0);
+            SendMessageW(entries, WM_KEYDOWN, VK_F2 as usize, 0);
             assert_eq!(text(editor), "second");
             let draft: Vec<u16> = "second-unsaved".encode_utf16().chain(Some(0)).collect();
             SendMessageW(editor, EM_SETSEL, 0, -1);
@@ -248,20 +282,21 @@ fn observation_child() {
                 assert_eq!(info.hwndFocus, editor);
             }
             select(entries, 0);
-            assert_eq!(text(editor), "first");
+            assert_eq!(IsWindowVisible(editor), 0);
+            assert_eq!(text(preview), "first");
             select(entries, 2);
-            assert_eq!(text(editor), "second-unsaved");
+            assert_eq!(text(preview), "second-unsaved");
             SendMessageW(window, WM_COMMAND, 111, 0);
             wait(|| {
-                IsWindowEnabled(editor) != 0
+                IsWindowEnabled(preview) != 0
                     && SendMessageW(entries, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize)
                         == 0
             });
-            assert_eq!(text(editor), "first");
+            assert_eq!(text(preview), "first");
             select(entries, 2);
-            assert_eq!(text(editor), "third");
-            assert_eq!(
-                GetWindowLongPtrW(editor, GWL_STYLE) & ES_READONLY as isize,
+            assert_eq!(text(preview), "third");
+            assert_ne!(
+                GetWindowLongPtrW(preview, GWL_STYLE) & ES_READONLY as isize,
                 0
             );
             *external.lock().unwrap() = "first".into();
@@ -273,9 +308,9 @@ fn observation_child() {
                 SendMessageW(entries, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize),
                 -1
             );
-            assert_eq!(text(editor), "");
+            assert_eq!(text(preview), "");
             assert_ne!(
-                GetWindowLongPtrW(editor, GWL_STYLE) & ES_READONLY as isize,
+                GetWindowLongPtrW(preview, GWL_STYLE) & ES_READONLY as isize,
                 0
             );
             SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
@@ -285,25 +320,25 @@ fn observation_child() {
                 SendMessageW(entries, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize),
                 -1
             );
-            assert_eq!(text(editor), "");
+            assert_eq!(text(preview), "");
             assert_ne!(
-                GetWindowLongPtrW(editor, GWL_STYLE) & ES_READONLY as isize,
+                GetWindowLongPtrW(preview, GWL_STYLE) & ES_READONLY as isize,
                 0
             );
             select(entries, 0);
-            assert_eq!(text(editor), "first");
-            assert_eq!(
-                GetWindowLongPtrW(editor, GWL_STYLE) & ES_READONLY as isize,
+            assert_eq!(text(preview), "first");
+            assert_ne!(
+                GetWindowLongPtrW(preview, GWL_STYLE) & ES_READONLY as isize,
                 0
             );
             select(GetDlgItem(window, 103), 1);
-            assert_eq!(text(editor), "00 FF");
+            assert_eq!(text(preview), "00 FF");
             SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
             SendMessageW(window, WM_TIMER, 1, 0);
             wait(|| native_status::healthy(window));
-            assert_eq!(text(editor), "00 FF");
+            assert_eq!(text(preview), "00 FF");
             assert_ne!(
-                GetWindowLongPtrW(editor, GWL_STYLE) & ES_READONLY as isize,
+                GetWindowLongPtrW(preview, GWL_STYLE) & ES_READONLY as isize,
                 0
             );
         });
