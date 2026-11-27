@@ -11,6 +11,7 @@ use windows_sys::Win32::{
 
 const MAX_DEPTH: usize = 32;
 const MAX_REFERENCES: usize = 2048;
+const MAX_INPUT_BYTES: usize = 1024 * 1024;
 const MAX_OUTPUT_BYTES: usize = 256 * 1024;
 
 #[derive(Default)]
@@ -66,6 +67,7 @@ impl Application {
             builtins,
             active: Vec::new(),
             remaining_references: MAX_REFERENCES,
+            remaining_input_bytes: MAX_INPUT_BYTES,
             output: String::new(),
             incomplete: false,
         };
@@ -92,6 +94,7 @@ struct Expansion<'a> {
     builtins: &'a Builtins,
     active: Vec<String>,
     remaining_references: usize,
+    remaining_input_bytes: usize,
     output: String,
     incomplete: bool,
 }
@@ -127,7 +130,20 @@ impl Expansion<'_> {
 
         match self.saved_value(name) {
             Ok(Some(value)) => {
-                let Some(raw) = value.raw_text() else {
+                // Bound decoding independently of the output. A large saved
+                // value can expand to almost nothing.
+                let input_bytes = if matches!(value.registry_type, 1 | 2) {
+                    value.bytes.len()
+                } else {
+                    0
+                };
+                let remaining_input_bytes = self
+                    .remaining_input_bytes
+                    .checked_sub(input_bytes)
+                    .ok_or(LimitReached)?;
+                let raw = value.raw_text();
+                self.remaining_input_bytes = remaining_input_bytes;
+                let Some(raw) = raw else {
                     return self.leave_literal(token);
                 };
                 if self.active.len() >= MAX_DEPTH {
