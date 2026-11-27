@@ -394,3 +394,52 @@ fn oversized_joined_entries_are_rejected_before_intent_in_both_scopes() {
     assert_eq!(registry.0.into_inner(), values);
     std::fs::remove_dir_all(directory).unwrap();
 }
+
+#[test]
+fn preview_reads_the_observed_value_while_save_keeps_raw_history() {
+    use environment_variable_manager::entry_expansion::Builtins;
+
+    let (registry, directory) = fixture();
+    let mut app = Application::open(&registry, &directory);
+    let builtins = Builtins::default();
+    let raw = " %OTHER% ";
+    app.edit_entries(Scope::User, "Other", vec!["unsaved".into()])
+        .unwrap();
+    app.edit_entries(Scope::User, "mixed", vec![raw.into(), String::new()])
+        .unwrap();
+    let preview = app.expanded_entry(Scope::User, raw, &builtins);
+    assert_eq!(preview.text, " keep ");
+    assert!(!preview.incomplete);
+    assert!(app.history(None, 0, 10).unwrap().is_empty());
+
+    let observed = Variable::text(Scope::User, "Other", "new;saved", false);
+    registry.write_user(&observed).unwrap();
+    app.observe(&registry);
+    assert_eq!(
+        app.expanded_entry(Scope::User, raw, &builtins).text,
+        " new;saved "
+    );
+    assert_eq!(app.draft(Scope::User, "mixed").unwrap().entries, [raw, ""]);
+    assert_eq!(
+        app.draft(Scope::User, "Other").unwrap().entries,
+        ["unsaved"]
+    );
+
+    assert_eq!(
+        app.save(&registry, Scope::User, "mixed"),
+        Ok(SaveOutcome::Saved)
+    );
+    let expected = Variable::text(Scope::User, "MiXeD", " %OTHER% ;", true);
+    assert_eq!(
+        registry.read_scope(Scope::User).unwrap(),
+        [expected.clone(), observed]
+    );
+    let history = app.history(Some((Scope::User, "mixed")), 0, 10).unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(
+        history[0].before,
+        Some(Variable::text(Scope::User, "MiXeD", " a;;b\nline;", true))
+    );
+    assert_eq!(history[0].after, Some(expected));
+    std::fs::remove_dir_all(directory).unwrap();
+}

@@ -29,6 +29,11 @@ that concrete session.
    and exact saved text/type; use disposable fixtures for each case as needed.
 3. Edit two fixtures, switch selection/filter, and discard one draft. Confirm the
    other draft survives and navigation never saves. Save directly without review.
+   Verify a single click selects and a double-click or F2 opens the raw value
+   editor on the row. Check Enter, Escape, Tab and Save while the editor is open.
+   Select a fixture entry containing %SystemRoot% or %USERPROFILE% and copy the
+   expanded preview. Compare the saved value and history against the raw entry.
+   Check editor alignment while scrolling and resizing at the intended display scale.
 4. Inspect selected and all-variable history. Verify added/edited entries in After,
    deleted entries in Before, neutral unchanged entries, text labels, exact empty
    entries and distinct absence. Check paging and inline clear/cancel on disposable
