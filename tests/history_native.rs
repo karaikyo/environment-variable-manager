@@ -697,9 +697,18 @@ fn native_path_preview_child() {
             assert_eq!(cell(entries, row, 1), *value, "loaded entry row {row}");
         }
         assert_eq!(text(GetDlgItem(main, 105)), expected[0]);
-        SendMessageW(GetDlgItem(main, 105), EM_SETSEL, 0, -1);
         SendMessageW(
-            GetDlgItem(main, 105),
+            entries,
+            WM_KEYDOWN,
+            windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F2 as usize,
+            0,
+        );
+        let editor = GetDlgItem(main, 114);
+        assert_ne!(IsWindowVisible(editor), 0);
+        assert_eq!(text(editor), expected[0]);
+        SendMessageW(editor, EM_SETSEL, 0, -1);
+        SendMessageW(
+            editor,
             EM_REPLACESEL,
             1,
             wide(r"D:\Changed\bin").as_ptr() as isize,

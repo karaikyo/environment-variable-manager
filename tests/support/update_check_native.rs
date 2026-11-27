@@ -148,7 +148,6 @@ fn native_check_interaction_child() {
         let result = std::panic::catch_unwind(|| {
             assert_eq!(responses.calls.load(Ordering::SeqCst), 0);
             let entries = GetDlgItem(window, 104);
-            let editor = GetDlgItem(window, 105);
             select(entries, 2);
             SendMessageW(window, WM_COMMAND, 160, 0);
             wait(|| responses.calls.load(Ordering::SeqCst) == 1);
@@ -156,6 +155,7 @@ fn native_check_interaction_child() {
             assert_eq!(responses.calls.load(Ordering::SeqCst), 1);
             assert_eq!(text(GetDlgItem(window, 162)), "Checking for updates...");
             assert_eq!(IsWindowEnabled(GetDlgItem(window, 160)), 0);
+            let editor = start_inline_edit(window);
             assert_ne!(IsWindowEnabled(editor), 0);
             let draft: Vec<u16> = "third-draft".encode_utf16().chain(Some(0)).collect();
             SendMessageW(editor, EM_SETSEL, 0, -1);
@@ -183,7 +183,9 @@ fn native_check_interaction_child() {
             );
             responses.mode.store(1, Ordering::SeqCst);
             wait(|| text(GetDlgItem(window, 162)).starts_with("New version available: 999.0.0"));
+            assert!(IsWindowVisible(editor) != 0);
             assert_eq!(text(editor), "third-draft");
+            assert_eq!(text(GetDlgItem(window, 105)), "third-draft");
             assert_eq!(
                 SendMessageW(entries, LVM_GETNEXTITEM, usize::MAX, LVNI_SELECTED as isize),
                 2
@@ -236,7 +238,7 @@ fn native_check_interaction_child() {
             wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
             assert_eq!(responses.calls.load(Ordering::SeqCst), 2);
             assert!(text(GetDlgItem(window, 162)).starts_with("Check failed:"));
-            assert_eq!(text(editor), "third-draft");
+            assert_eq!(text(GetDlgItem(window, 105)), "third-draft");
             responses.mode.store(3, Ordering::SeqCst);
             SendMessageW(window, WM_COMMAND, 160, 0);
             wait(|| text(GetDlgItem(window, 162)) == "Up to date.");
@@ -350,7 +352,7 @@ fn native_check_lifecycle_child() {
             responses.mode.store(0, Ordering::SeqCst);
             SendMessageW(window, WM_COMMAND, 160, 0);
             wait(|| responses.active.load(Ordering::SeqCst) == 1);
-            let editor = GetDlgItem(window, 105);
+            let editor = start_inline_edit(window);
             let draft: Vec<u16> = "owned unsaved draft"
                 .encode_utf16()
                 .chain(Some(0))
@@ -396,6 +398,19 @@ fn native_check_lifecycle_child() {
     if let Err(e) = driver.join().unwrap() {
         std::panic::resume_unwind(e)
     }
+}
+unsafe fn start_inline_edit(
+    window: windows_sys::Win32::Foundation::HWND,
+) -> windows_sys::Win32::Foundation::HWND {
+    SendMessageW(
+        GetDlgItem(window, 104),
+        WM_KEYDOWN,
+        windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_F2 as usize,
+        0,
+    );
+    let editor = GetDlgItem(window, 114);
+    assert_ne!(IsWindowVisible(editor), 0, "F2 opens the inline editor");
+    editor
 }
 use crate::native_status;
 use windows_sys::Win32::{
