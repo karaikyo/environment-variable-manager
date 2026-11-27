@@ -6,6 +6,12 @@ release; controlled native acceptance checks remain open.
 
 ## [Unreleased]
 
+### Changed
+
+- Edit raw value entries directly in the list by double-clicking a row or
+  pressing F2. The selected entry pane shows a copyable, read-only preview
+  with Windows variable references expanded.
+
 ## [0.1.5] - 2026-11-21
 
 ### Added

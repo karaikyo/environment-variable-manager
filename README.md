@@ -12,11 +12,16 @@ Use **Check for updates** to look up published releases on GitHub, including
 previews. If a newer version is available, **Open release page** takes you to
 the download in your browser. Install the ZIP manually and keep `data/`.
 
-Browse and search user/system variables separately, with each semicolon-delimited
-value entry on its own row. Save applies the selected draft directly; Discard
-resets only that draft. Navigation and the tray preserve unsaved drafts. Creating,
-deleting and preserving plain/expandable value types are supported. System writes
-request same-account administrator consent through a short-lived helper.
+Browse and search user and system variables separately. Each value entry has its
+own row. Click a row to see its expanded value below the list. For example,
+%SystemRoot%\System32 displays the Windows installation path with \System32
+appended. The preview is read-only and copyable.
+
+Double-click a row or press **F2** on the selected row to edit its raw text.
+**Enter** finishes the edit in the draft and **Esc** cancels the current row edit.
+Use **Save** to apply the selected draft or **Discard** to reload the saved value.
+Navigation and the tray preserve unsaved drafts. System writes request
+same-account administrator consent through a short-lived helper.
 
 History records app-made edits and observed persistent external changes. It is an
 observed history, not a complete audit. The separate history window shows exact
