@@ -65,13 +65,22 @@ pub(crate) fn init_controls() -> Result<&'static CommonControls, String> {
             };
             let subclass = CommonControls {
                 set_window_subclass: unsafe {
-                    std::mem::transmute(subclass_export(c"SetWindowSubclass")?)
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(HWND, SUBCLASSPROC, usize, usize) -> BOOL,
+                    >(subclass_export(c"SetWindowSubclass")?)
                 },
                 remove_window_subclass: unsafe {
-                    std::mem::transmute(subclass_export(c"RemoveWindowSubclass")?)
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(HWND, SUBCLASSPROC, usize) -> BOOL,
+                    >(subclass_export(c"RemoveWindowSubclass")?)
                 },
                 def_subclass_proc: unsafe {
-                    std::mem::transmute(subclass_export(c"DefSubclassProc")?)
+                    std::mem::transmute::<
+                        unsafe extern "system" fn() -> isize,
+                        unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+                    >(subclass_export(c"DefSubclassProc")?)
                 },
             };
             let function =
