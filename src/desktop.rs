@@ -873,6 +873,17 @@ impl WindowState {
                 })
                 .map(|d| (d.scope, d.name.clone())),
         );
+        // A background change can make the saved value stop matching the search.
+        // Keep the selected draft and its conflict visible until the user navigates away.
+        if let Some((scope, name)) = selected.as_ref().filter(|(scope, name)| {
+            observation
+                && app.draft(*scope, name).is_some()
+                && !self.visible.iter().any(|(visible_scope, visible_name)| {
+                    visible_scope == scope && crate::same_name(visible_name, name)
+                })
+        }) {
+            self.visible.push((*scope, name.clone()));
+        }
         self.visible.sort_by_key(|(scope, name)| {
             (
                 if *scope == Scope::User { 0 } else { 1 },
@@ -2170,7 +2181,6 @@ unsafe extern "system" fn window_proc(
             if (id == SEARCH && event == EN_CHANGE as usize)
                 || (id == FILTER && event == CBN_SELCHANGE as usize)
             {
-                state.awaiting_variable_selection = false;
                 state.populate();
             }
             0

@@ -549,7 +549,12 @@ fn preview_child() {
             assert_eq!(idle_preview, r"D:\Next;D:\Other\tail");
             wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
 
+            let search = GetDlgItem(window, 101);
+            let query: Vec<u16> = "System32".encode_utf16().chain(Some(0)).collect();
+            SendMessageW(search, WM_SETTEXT, 0, query.as_ptr() as isize);
+            assert_eq!(SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0), 1);
             start_row(0);
+            assert_eq!(text(preview), r"C:\Windows\System32");
             SendMessageW(editor, EM_SETSEL, usize::MAX, -1);
             {
                 let mut saved = observed.saved.lock().unwrap();
@@ -574,6 +579,8 @@ fn preview_child() {
             assert_eq!(text(preview), r"C:\Windows\System32!");
             assert_eq!(IsWindowEnabled(save), 0, "external conflict blocks Save");
             assert_eq!(observed.writes.lock().unwrap().len(), 1);
+            assert_eq!(SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0), 1);
+            SendMessageW(search, WM_SETTEXT, 0, [0u16].as_ptr() as isize);
             SendMessageW(window, WM_COMMAND, 111, 0);
             wait(|| text(preview) == "external");
             assert_eq!(IsWindowVisible(editor), 0);
@@ -619,6 +626,19 @@ fn preview_child() {
             );
             assert_eq!(SendMessageW(entries, LVM_GETITEMCOUNT, 0, 0), 0);
             assert_eq!(text(preview), "");
+            let query: Vec<u16> = "Dependency".encode_utf16().chain(Some(0)).collect();
+            SendMessageW(search, WM_SETTEXT, 0, query.as_ptr() as isize);
+            assert_eq!(SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0), 1);
+            assert_eq!(
+                SendMessageW(
+                    variables,
+                    LVM_GETNEXTITEM,
+                    usize::MAX,
+                    LVNI_SELECTED as isize
+                ),
+                -1,
+                "changing the search must not implicitly select another variable"
+            );
             select(variables, 0);
             assert_eq!(text(preview), r"D:\Next");
         });
