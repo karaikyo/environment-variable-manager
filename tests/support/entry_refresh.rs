@@ -17,8 +17,10 @@ use std::{
 };
 use windows_sys::Win32::{
     Foundation::*,
+    Graphics::Gdi::MapWindowPoints,
     UI::{
         Controls::*,
+        HiDpi::GetDpiForWindow,
         Input::KeyboardAndMouse::{IsWindowEnabled, VK_ESCAPE, VK_F2, VK_RETURN, VK_TAB},
         WindowsAndMessaging::*,
     },
@@ -105,6 +107,7 @@ impl StartupRegistration for Registration {
         Ok(())
     }
 }
+#[track_caller]
 fn wait(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !condition() {
@@ -415,6 +418,53 @@ fn observation_child() {
     }
 }
 
+unsafe fn value_cell(entries: HWND, row: usize) -> RECT {
+    let mut cell = RECT {
+        left: LVIR_BOUNDS as i32,
+        top: 1,
+        ..Default::default()
+    };
+    assert_ne!(
+        SendMessageW(
+            entries,
+            LVM_GETSUBITEMRECT,
+            row,
+            &mut cell as *mut _ as isize
+        ),
+        0
+    );
+    cell
+}
+
+#[track_caller]
+unsafe fn assert_editor_position(entries: HWND, editor: HWND, row: usize) {
+    let mut client = RECT::default();
+    let mut header = RECT::default();
+    let heading = SendMessageW(entries, LVM_GETHEADER, 0, 0) as HWND;
+    assert_ne!(GetClientRect(entries, &mut client), 0);
+    assert_ne!(GetClientRect(heading, &mut header), 0);
+    let cell = value_cell(entries, row);
+    let mut expected = [
+        POINT {
+            x: cell.left.max(0),
+            y: cell.top.max(header.bottom),
+        },
+        POINT {
+            x: cell.right.min(client.right),
+            y: cell.bottom.min(client.bottom),
+        },
+    ];
+    MapWindowPoints(entries, std::ptr::null_mut(), expected.as_mut_ptr(), 2);
+    let mut actual = RECT::default();
+    assert_ne!(GetWindowRect(editor, &mut actual), 0);
+    assert_ne!(IsWindowVisible(editor), 0);
+    assert_eq!(
+        [actual.left, actual.top, actual.right, actual.bottom],
+        [expected[0].x, expected[0].y, expected[1].x, expected[1].y],
+        "editor should cover the visible portion of the selected value cell"
+    );
+}
+
 #[test]
 #[ignore = "executed only by the owned native child harness"]
 fn preview_child() {
@@ -428,6 +478,15 @@ fn preview_child() {
             Variable::text(Scope::User, NAME, RAW, true),
             Variable::text(Scope::User, "Dependency", r"C:\First", false),
             Variable::text(Scope::System, NAME, r"%USERPROFILE%\bin;%unknown%\x", false),
+            Variable::text(
+                Scope::System,
+                "ScrollRows",
+                &(0..40)
+                    .map(|row| format!("row-{row}"))
+                    .collect::<Vec<_>>()
+                    .join(";"),
+                false,
+            ),
         ])),
         writes: Arc::default(),
         read_pause: Arc::default(),
@@ -469,13 +528,57 @@ fn preview_child() {
             assert!(text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
             select(variables, 1);
             assert_eq!(text(preview), r"C:\Windows\System32");
-            assert_eq!(SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0), 3);
+            assert_eq!(SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0), 4);
             assert_eq!(SendMessageW(entries, LVM_GETITEMCOUNT, 0, 0), 7);
+
+            SendMessageW(preview, EM_SETSEL, 0, -1);
+            assert_eq!(
+                SendMessageW(preview, EM_GETSEL, 0, 0),
+                (r"C:\Windows\System32".len() << 16) as isize
+            );
+            SendMessageW(preview, WM_CLEAR, 0, 0);
             SendMessageW(preview, WM_CHAR, b'X' as usize, 0);
             assert_eq!(text(preview), r"C:\Windows\System32");
             assert_eq!(IsWindowEnabled(save), 0);
 
             start_row(2);
+            let mut bounds = RECT::default();
+            assert_ne!(GetWindowRect(window, &mut bounds), 0);
+            let dpi = GetDpiForWindow(window) as usize;
+            let flags = SWP_NOMOVE | SWP_NOACTIVATE | SWP_NOZORDER;
+            assert_ne!(
+                SetWindowPos(
+                    window,
+                    std::ptr::null_mut(),
+                    0,
+                    0,
+                    bounds.right - bounds.left + 80,
+                    bounds.bottom - bounds.top + 60,
+                    flags
+                ),
+                0
+            );
+            assert_editor_position(entries, editor, 2);
+            let larger_dpi = dpi + 24;
+            let larger = RECT {
+                right: bounds.left + (bounds.right - bounds.left) * larger_dpi as i32 / dpi as i32,
+                bottom: bounds.top + (bounds.bottom - bounds.top) * larger_dpi as i32 / dpi as i32,
+                ..bounds
+            };
+            SendMessageW(
+                window,
+                WM_DPICHANGED,
+                larger_dpi << 16 | larger_dpi,
+                &larger as *const _ as isize,
+            );
+            assert_editor_position(entries, editor, 2);
+            SendMessageW(
+                window,
+                WM_DPICHANGED,
+                dpi << 16 | dpi,
+                &bounds as *const _ as isize,
+            );
+            assert_editor_position(entries, editor, 2);
             assert_eq!(text(editor), r"%DEPENDENCY%\tail");
             assert_eq!(text(preview), r"C:\First\tail");
             SendMessageW(editor, EM_SETSEL, 2, 5);
@@ -614,7 +717,7 @@ fn preview_child() {
                 .unwrap()
                 .retain(|v| v.scope != Scope::User || v.name != NAME);
             SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
-            wait(|| SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0) == 2);
+            wait(|| SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0) == 3);
             assert_eq!(
                 SendMessageW(
                     variables,
@@ -641,6 +744,32 @@ fn preview_child() {
             );
             select(variables, 0);
             assert_eq!(text(preview), r"D:\Next");
+
+            select(variables, 2);
+            start_row(2);
+            assert_eq!(text(editor), "row-2");
+            assert_editor_position(entries, editor, 2);
+            let row = value_cell(entries, 2);
+            SendMessageW(entries, WM_VSCROLL, SB_LINEDOWN as usize, 0);
+            assert_ne!(value_cell(entries, 2).top, row.top);
+            assert_editor_position(entries, editor, 2);
+            assert_ne!(
+                SendMessageW(entries, LVM_SCROLL, 0, (row.top - row.bottom) as isize),
+                0
+            );
+            assert_eq!(value_cell(entries, 2).top, row.top);
+            assert_editor_position(entries, editor, 2);
+            replace("pending-row-2");
+            assert_ne!(IsWindowEnabled(save), 0);
+            SendMessageW(entries, WM_VSCROLL, SB_BOTTOM as usize, 0);
+            assert_eq!(IsWindowVisible(editor), 0);
+            assert_eq!(text(preview), "pending-row-2");
+            assert_ne!(IsWindowEnabled(save), 0);
+            assert_eq!(observed.writes.lock().unwrap().len(), 1);
+            SendMessageW(window, WM_COMMAND, 111, 0);
+            wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
+            select(entries, 2);
+            assert_eq!(text(preview), "row-2");
         });
         observed.read_pause.store(0, Ordering::SeqCst);
         SendMessageW(window, WM_COMMAND, 151, 0);
