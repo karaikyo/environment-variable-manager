@@ -7,6 +7,7 @@ use crate::{
     lifecycle::{ExitDecision, Lifecycle},
     native_lifecycle::{self, Tray},
     startup::{Startup, StartupRegistration, WindowsStartup},
+    system_libraries::{init_controls, CommonControls},
 };
 use crate::{Application, RegistryWriter, Scope};
 use std::{
@@ -197,6 +198,7 @@ struct WindowState {
     confirm_delete: HWND,
     cancel_delete: HWND,
     entries: HWND,
+    controls: &'static CommonControls,
     entry_label: HWND,
     entry: HWND,
     editor: HWND,
@@ -220,6 +222,7 @@ impl WindowState {
             browser,
             builtins,
         }: WindowServices,
+        controls: &'static CommonControls,
     ) -> Self {
         Self {
             lifecycle: Lifecycle::default(),
@@ -259,6 +262,7 @@ impl WindowState {
             confirm_delete: null_mut(),
             cancel_delete: null_mut(),
             entries: null_mut(),
+            controls,
             entry_label: null_mut(),
             entry: null_mut(),
             editor: null_mut(),
@@ -273,7 +277,7 @@ impl WindowState {
             update_status: null_mut(),
         }
     }
-    unsafe fn create(&mut self, parent: HWND) {
+    unsafe fn create(&mut self, parent: HWND) -> bool {
         self.dpi = GetDpiForWindow(parent).max(96);
         self.startup = child(
             parent,
@@ -398,6 +402,15 @@ impl WindowState {
             WS_EX_CLIENTEDGE,
             ENTRIES,
         );
+        if (self.controls.set_window_subclass)(
+            self.entries,
+            Some(entries_subclass),
+            ENTRIES,
+            self.controls as *const CommonControls as usize,
+        ) == 0
+        {
+            return false;
+        }
         configure_list(
             self.entries,
             &["Entry", "Value (line breaks shown as \\r and \\n)"],
@@ -503,6 +516,7 @@ impl WindowState {
         }
         SetTimer(parent, LOAD_TIMER, 100, None);
         SetFocus(self.search);
+        true
     }
     unsafe fn set_font(&mut self) {
         let previous = self.font;
@@ -2008,6 +2022,36 @@ unsafe fn window_text(hwnd: HWND) -> String {
     let len = GetWindowTextW(hwnd, text.as_mut_ptr(), text.len() as i32);
     String::from_utf16_lossy(&text[..len as usize])
 }
+unsafe extern "system" fn entries_subclass(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    id: usize,
+    reference: usize,
+) -> LRESULT {
+    let controls = &*(reference as *const CommonControls);
+    if message == WM_NCDESTROY {
+        (controls.remove_window_subclass)(hwnd, Some(entries_subclass), id);
+    }
+    let result = (controls.def_subclass_proc)(hwnd, message, wparam, lparam);
+    // LVN_ENDSCROLL requires version 6 common controls. Align after the
+    // list view has handled the message so its cell geometry reflects the scroll.
+    if matches!(
+        message,
+        WM_VSCROLL | WM_HSCROLL | WM_MOUSEWHEEL | WM_MOUSEHWHEEL | LVM_SCROLL | LVM_ENSUREVISIBLE
+    ) {
+        let pointer =
+            GetWindowLongPtrW(GetParent(hwnd), GWLP_USERDATA) as *const RefCell<WindowState>;
+        if let Some(state) = pointer.as_ref() {
+            if let Ok(mut state) = state.try_borrow_mut() {
+                state.align_editor();
+            }
+        }
+    }
+    result
+}
+
 unsafe extern "system" fn window_proc(
     hwnd: HWND,
     message: u32,
@@ -2059,8 +2103,11 @@ unsafe extern "system" fn window_proc(
             0
         }
         WM_CREATE => {
-            state.create(hwnd);
-            0
+            if state.create(hwnd) {
+                0
+            } else {
+                -1
+            }
         }
         WM_SIZE => {
             state.layout(hwnd);
@@ -2220,9 +2267,6 @@ unsafe extern "system" fn window_proc(
                         }
                     }
                 }
-                (ENTRIES, LVN_ENDSCROLL) => {
-                    state.align_editor();
-                }
                 _ => {}
             }
             0
@@ -2348,7 +2392,7 @@ fn run_window(
     start_in_tray: bool,
     services: WindowServices,
 ) -> Result<(), String> {
-    crate::system_libraries::init_controls()?;
+    let controls = init_controls()?;
     let (sender, receiver) = sync_channel(1);
     let (window_ready_sender, window_ready_receiver) = sync_channel(1);
     let (work_sender, work_receiver) = sync_channel(1);
@@ -2495,6 +2539,7 @@ fn run_window(
         work_sender,
         monitor,
         services,
+        controls,
     )));
     let result = unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);

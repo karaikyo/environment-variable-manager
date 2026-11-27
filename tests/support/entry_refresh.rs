@@ -107,6 +107,7 @@ impl StartupRegistration for Registration {
         Ok(())
     }
 }
+#[track_caller]
 fn wait(mut condition: impl FnMut() -> bool) {
     let deadline = Instant::now() + Duration::from_secs(8);
     while !condition() {
@@ -746,7 +747,9 @@ fn preview_child() {
             assert_ne!(IsWindowEnabled(save), 0);
             assert_eq!(observed.writes.lock().unwrap().len(), 1);
             SendMessageW(window, WM_COMMAND, 111, 0);
-            wait(|| text(preview) == "row-2");
+            wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
+            select(entries, 2);
+            assert_eq!(text(preview), "row-2");
         });
         observed.read_pause.store(0, Ordering::SeqCst);
         SendMessageW(window, WM_COMMAND, 151, 0);

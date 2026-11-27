@@ -1,6 +1,13 @@
 //! Optional non-KnownDLL dependencies are loaded only from System32, after main.
-use std::ptr::null_mut;
-use windows_sys::Win32::{Foundation::HMODULE, System::LibraryLoader::*, UI::Controls::*};
+use std::{ffi::CStr, ptr::null_mut, sync::OnceLock};
+use windows_sys::{
+    core::BOOL,
+    Win32::{
+        Foundation::{HMODULE, HWND, LPARAM, LRESULT, WPARAM},
+        System::LibraryLoader::*,
+        UI::{Controls::*, Shell::SUBCLASSPROC},
+    },
+};
 struct Library(HMODULE);
 impl Drop for Library {
     fn drop(&mut self) {
@@ -39,11 +46,34 @@ pub(crate) fn random_bytes(bytes: &mut [u8]) -> Result<(), String> {
     }
     Ok(())
 }
-pub(crate) fn init_controls() -> Result<(), String> {
-    static CONTROLS: std::sync::OnceLock<Result<usize, String>> = std::sync::OnceLock::new();
+
+pub(crate) struct CommonControls {
+    pub(crate) set_window_subclass:
+        unsafe extern "system" fn(HWND, SUBCLASSPROC, usize, usize) -> BOOL,
+    pub(crate) remove_window_subclass: unsafe extern "system" fn(HWND, SUBCLASSPROC, usize) -> BOOL,
+    pub(crate) def_subclass_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+}
+
+pub(crate) fn init_controls() -> Result<&'static CommonControls, String> {
+    static CONTROLS: OnceLock<Result<CommonControls, String>> = OnceLock::new();
     CONTROLS
         .get_or_init(|| {
             let library = load_system("comctl32.dll")?;
+            let subclass_export = |name: &CStr| {
+                unsafe { GetProcAddress(library.0, name.as_ptr().cast()) }
+                    .ok_or("Windows common controls subclassing unavailable")
+            };
+            let subclass = CommonControls {
+                set_window_subclass: unsafe {
+                    std::mem::transmute(subclass_export(c"SetWindowSubclass")?)
+                },
+                remove_window_subclass: unsafe {
+                    std::mem::transmute(subclass_export(c"RemoveWindowSubclass")?)
+                },
+                def_subclass_proc: unsafe {
+                    std::mem::transmute(subclass_export(c"DefSubclassProc")?)
+                },
+            };
             let function =
                 unsafe { GetProcAddress(library.0, c"InitCommonControlsEx".as_ptr().cast()) }
                     .ok_or("Windows common controls unavailable")?;
@@ -58,12 +88,10 @@ pub(crate) fn init_controls() -> Result<(), String> {
             if unsafe { function(&controls) } == 0 {
                 return Err("Cannot initialize Windows common controls".into());
             }
-            let module = library.0 as usize;
             // Window class procedures remain in this module for the process lifetime.
             std::mem::forget(library);
-            Ok(module)
+            Ok(subclass)
         })
         .as_ref()
-        .map(|_| ())
         .map_err(Clone::clone)
 }
