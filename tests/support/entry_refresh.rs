@@ -2,8 +2,9 @@
 use crate::native_status;
 use environment_variable_manager::{
     desktop,
+    entry_expansion::Builtins,
     startup::{RegistrationState, StartupRegistration},
-    RegistryReader, RegistryWriter, Scope, Variable,
+    Application, RegistryReader, RegistryWriter, Scope, Variable,
 };
 use std::{
     path::PathBuf,
@@ -15,7 +16,7 @@ use windows_sys::Win32::{
     Foundation::*,
     UI::{
         Controls::*,
-        Input::KeyboardAndMouse::{IsWindowEnabled, VK_ESCAPE, VK_F2},
+        Input::KeyboardAndMouse::{IsWindowEnabled, VK_ESCAPE, VK_F2, VK_RETURN},
         WindowsAndMessaging::*,
     },
 };
@@ -47,6 +48,36 @@ impl RegistryWriter for Fixture {
         panic!("This fixture must never write environment variables")
     }
 }
+#[derive(Clone)]
+struct PreviewRegistry {
+    saved: Arc<Mutex<Vec<Variable>>>,
+    writes: Arc<Mutex<Vec<Variable>>>,
+}
+impl RegistryReader for PreviewRegistry {
+    fn read_scope(&self, scope: Scope) -> Result<Vec<Variable>, String> {
+        Ok(self
+            .saved
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|v| v.scope == scope)
+            .cloned()
+            .collect())
+    }
+}
+impl RegistryWriter for PreviewRegistry {
+    fn write_user(&self, value: &Variable) -> Result<(), String> {
+        let mut saved = self.saved.lock().unwrap();
+        let current = saved
+            .iter_mut()
+            .find(|v| v.scope == value.scope && v.name == value.name)
+            .unwrap();
+        *current = value.clone();
+        self.writes.lock().unwrap().push(value.clone());
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 struct Registration(Arc<Mutex<RegistrationState>>);
 impl StartupRegistration for Registration {
@@ -88,6 +119,10 @@ fn automatic_observation_preserves_active_entry_and_editor_selection() {
 #[test]
 fn invalid_startup_path_can_be_disabled_through_the_checkbox() {
     run_child("entry_refresh::startup_path_child");
+}
+#[test]
+fn inline_editor_previews_owned_windows_paths_and_saves_literal_entries() {
+    run_child("entry_refresh::preview_child");
 }
 fn run_child(test: &str) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -359,6 +394,153 @@ fn observation_child() {
         Registration::default(),
         PathBuf::from("C:/Owned/app.exe"),
         false,
+    )
+    .unwrap();
+    if let Err(error) = controller.join().unwrap() {
+        std::panic::resume_unwind(error);
+    }
+}
+
+#[test]
+#[ignore = "executed only by the owned native child harness"]
+fn preview_child() {
+    const NAME: &str = "OwnedPaths";
+    const RAW: &str = "%systemroot%\\System32;%USERPROFILE%\\bin;%DEPENDENCY%\\tail;duplicate;duplicate;first\rsecond\nthird\r\nlast;";
+    const SAVED: &str = "%systemroot%\\System32;%USERPROFILE%\\bin;%DEPENDENCY%\\tail;duplicate;%USERPROFILE%\\tools;first\rsecond\nthird\r\nlast!;";
+    let directory =
+        PathBuf::from(std::env::var_os("EVM_ENTRY_REFRESH_FIXTURE").unwrap()).join("data");
+    let registry = PreviewRegistry {
+        saved: Arc::new(Mutex::new(vec![
+            Variable::text(Scope::User, NAME, RAW, true),
+            Variable::text(Scope::User, "Dependency", r"C:\First", false),
+            Variable::text(Scope::System, NAME, r"%USERPROFILE%\bin;%unknown%\x", false),
+        ])),
+        writes: Arc::default(),
+    };
+    let observed = registry.clone();
+    let query = Application::open(&registry, &directory);
+    let controller = std::thread::spawn(move || unsafe {
+        let mut window = std::ptr::null_mut();
+        wait(|| {
+            window =
+                native_status::find_owned_window("EnvironmentManager.Main", std::process::id());
+            !window.is_null() && native_status::healthy(window)
+        });
+        let result = std::panic::catch_unwind(|| {
+            let variables = GetDlgItem(window, 103);
+            let entries = GetDlgItem(window, 104);
+            let preview = GetDlgItem(window, 105);
+            let editor = GetDlgItem(window, 114);
+            let save = GetDlgItem(window, 110);
+            let start_row = |row| {
+                select(entries, row);
+                SendMessageW(entries, WM_KEYDOWN, VK_F2 as usize, 0);
+                assert_ne!(IsWindowVisible(editor), 0);
+            };
+            let replace = |value: &str| {
+                let input: Vec<u16> = value.encode_utf16().chain(Some(0)).collect();
+                SendMessageW(editor, EM_SETSEL, 0, -1);
+                SendMessageW(editor, EM_REPLACESEL, 1, input.as_ptr() as isize);
+            };
+            let finish = |key: u16| {
+                PostMessageW(editor, WM_KEYDOWN, key as usize, 0);
+                wait(|| IsWindowVisible(editor) == 0);
+            };
+
+            select(variables, 2);
+            assert_eq!(text(preview), r"D:\Profiles\Alex\bin");
+            select(entries, 1);
+            assert_eq!(text(preview), r"%unknown%\x");
+            assert!(text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
+            select(variables, 1);
+            assert_eq!(text(preview), r"C:\Windows\System32");
+            assert_eq!(SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0), 3);
+            assert_eq!(SendMessageW(entries, LVM_GETITEMCOUNT, 0, 0), 7);
+            SendMessageW(preview, WM_CHAR, b'X' as usize, 0);
+            assert_eq!(text(preview), r"C:\Windows\System32");
+            assert_eq!(IsWindowEnabled(save), 0);
+
+            start_row(2);
+            assert_eq!(text(editor), r"%DEPENDENCY%\tail");
+            assert_eq!(text(preview), r"C:\First\tail");
+            SendMessageW(editor, EM_SETSEL, 2, 5);
+            {
+                let mut saved = observed.saved.lock().unwrap();
+                let dependency = saved.iter_mut().find(|v| v.name == "Dependency").unwrap();
+                *dependency = Variable::text(Scope::User, "Dependency", r"D:\Next;D:\Other", false);
+            }
+            SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
+            wait(|| text(preview) == r"D:\Next;D:\Other\tail");
+            assert_ne!(IsWindowVisible(editor), 0);
+            assert_eq!(text(editor), r"%DEPENDENCY%\tail");
+            assert_eq!(SendMessageW(editor, EM_GETSEL, 0, 0), 5 << 16 | 2);
+            assert_eq!(SendMessageW(entries, LVM_GETITEMCOUNT, 0, 0), 7);
+            assert!(observed.writes.lock().unwrap().is_empty());
+            assert!(query
+                .history(Some((Scope::User, NAME)), 0, 10)
+                .unwrap()
+                .is_empty());
+            finish(VK_RETURN);
+
+            start_row(6);
+            assert_eq!(text(editor), "");
+            replace("invalid;entry");
+            assert_eq!(IsWindowEnabled(save), 0);
+            finish(VK_ESCAPE);
+            assert_eq!(text(preview), "");
+
+            start_row(5);
+            assert_eq!(text(editor), "first\rsecond\nthird\r\nlast");
+            SendMessageW(editor, EM_SETSEL, usize::MAX, -1);
+            let exclamation = [b'!' as u16, 0];
+            SendMessageW(editor, EM_REPLACESEL, 1, exclamation.as_ptr() as isize);
+            finish(VK_RETURN);
+
+            start_row(4);
+            assert_eq!(text(editor), "duplicate");
+            replace(r"%USERPROFILE%\tools");
+            assert_eq!(text(preview), r"D:\Profiles\Alex\tools");
+            assert_ne!(IsWindowEnabled(save), 0);
+            SendMessageW(save, BM_CLICK, 0, 0);
+            wait(|| {
+                observed.writes.lock().unwrap().len() == 1
+                    && query
+                        .history(Some((Scope::User, NAME)), 0, 10)
+                        .unwrap()
+                        .len()
+                        == 1
+            });
+            let writes = observed.writes.lock().unwrap();
+            assert_eq!(&*writes, &[Variable::text(Scope::User, NAME, SAVED, true)]);
+            let history = query.history(Some((Scope::User, NAME)), 0, 10).unwrap();
+            assert_eq!(
+                history[0].before.as_ref().unwrap().raw_text().as_deref(),
+                Some(RAW)
+            );
+            assert_eq!(
+                history[0].after.as_ref().unwrap().raw_text().as_deref(),
+                Some(SAVED)
+            );
+            assert_eq!(history[0].after.as_ref().unwrap().registry_type, 2);
+        });
+        SendMessageW(window, WM_COMMAND, 151, 0);
+        wait(|| {
+            IsWindow(window) == 0
+                || (IsWindowVisible(GetDlgItem(window, 153)) != 0
+                    && IsWindowEnabled(GetDlgItem(window, 153)) != 0)
+        });
+        if IsWindow(window) != 0 {
+            SendMessageW(window, WM_COMMAND, 153, 0);
+        }
+        result
+    });
+    desktop::run_with_preview_builtins(
+        registry,
+        directory,
+        Registration::default(),
+        PathBuf::from("C:/Owned/app.exe"),
+        false,
+        Builtins::new(Some(r"C:\Windows".into()), Some(r"D:\Profiles\Alex".into())),
     )
     .unwrap();
     if let Err(error) = controller.join().unwrap() {

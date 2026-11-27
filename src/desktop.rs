@@ -3,6 +3,7 @@ use crate::update_check::{
     Release, UpdateChecker, UpdateStatus, WindowsTransport, CURRENT_VERSION,
 };
 use crate::{
+    entry_expansion::Builtins,
     lifecycle::{ExitDecision, Lifecycle},
     native_lifecycle::{self, Tray},
     startup::{Startup, StartupRegistration, WindowsStartup},
@@ -125,6 +126,12 @@ fn scope_name(scope: Scope) -> &'static str {
     }
 }
 
+struct WindowServices {
+    checker: UpdateChecker,
+    browser: Box<dyn BrowserOpener>,
+    builtins: Builtins,
+}
+
 struct RowEdit {
     scope: Scope,
     name: String,
@@ -174,6 +181,7 @@ struct WindowState {
     buttons: Vec<HWND>,
     checker: UpdateChecker,
     browser: Box<dyn BrowserOpener>,
+    builtins: Builtins,
     update_version: HWND,
     check_updates: HWND,
     open_release: HWND,
@@ -184,8 +192,11 @@ impl WindowState {
         receiver: Receiver<Response>,
         sender: SyncSender<Work>,
         monitor: std::sync::Arc<std::sync::Mutex<crate::resume::Monitoring>>,
-        checker: UpdateChecker,
-        browser: Box<dyn BrowserOpener>,
+        WindowServices {
+            checker,
+            browser,
+            builtins,
+        }: WindowServices,
     ) -> Self {
         Self {
             lifecycle: Lifecycle::default(),
@@ -228,6 +239,7 @@ impl WindowState {
             buttons: Vec::new(),
             checker,
             browser,
+            builtins,
             update_version: null_mut(),
             check_updates: null_mut(),
             open_release: null_mut(),
@@ -1017,9 +1029,20 @@ impl WindowState {
         if let Some((index, entry)) = selected_index(self.entries)
             .and_then(|index| self.entry_values.get(index).map(|entry| (index, entry)))
         {
+            let Some((app, (scope, _))) = self.app.as_ref().zip(self.selected()) else {
+                return;
+            };
+            let preview = app.expanded_entry(scope, entry, &self.builtins);
+            let state = if preview.limit_reached {
+                " (expansion limit reached)"
+            } else if preview.incomplete {
+                " (incomplete expansion)"
+            } else {
+                ""
+            };
             self.render_preview(
-                &format!("Selected &entry — expanded value (row {})", index + 1),
-                entry,
+                &format!("Selected &entry {} — expanded value{state}", index + 1),
+                &preview.text,
             );
         } else {
             self.render_preview("Select a value &entry to preview", "");
@@ -2149,14 +2172,35 @@ pub fn run_with_startup(
     executable: PathBuf,
     start_in_tray: bool,
 ) -> Result<(), String> {
-    run_with_services(
+    run_with_preview_builtins(
         reader,
         data_directory,
         registration,
         executable,
         start_in_tray,
-        UpdateChecker::new(std::sync::Arc::new(WindowsTransport)),
-        WindowsBrowser,
+        Builtins::windows(),
+    )
+}
+/// Owned fixtures may supply Windows-provided preview values explicitly.
+pub fn run_with_preview_builtins(
+    reader: impl RegistryWriter + Send + 'static,
+    data_directory: PathBuf,
+    registration: impl StartupRegistration + Send + 'static,
+    executable: PathBuf,
+    start_in_tray: bool,
+    builtins: Builtins,
+) -> Result<(), String> {
+    run_window(
+        reader,
+        data_directory,
+        registration,
+        executable,
+        start_in_tray,
+        WindowServices {
+            checker: UpdateChecker::new(std::sync::Arc::new(WindowsTransport)),
+            browser: Box::new(WindowsBrowser),
+            builtins,
+        },
     )
 }
 /// Owned fixtures inject network and browser boundaries; no request starts on construction.
@@ -2168,6 +2212,27 @@ pub fn run_with_services(
     start_in_tray: bool,
     checker: UpdateChecker,
     browser: impl BrowserOpener + 'static,
+) -> Result<(), String> {
+    run_window(
+        reader,
+        data_directory,
+        registration,
+        executable,
+        start_in_tray,
+        WindowServices {
+            checker,
+            browser: Box::new(browser),
+            builtins: Builtins::windows(),
+        },
+    )
+}
+fn run_window(
+    reader: impl RegistryWriter + Send + 'static,
+    data_directory: PathBuf,
+    registration: impl StartupRegistration + Send + 'static,
+    executable: PathBuf,
+    start_in_tray: bool,
+    services: WindowServices,
 ) -> Result<(), String> {
     crate::system_libraries::init_controls()?;
     let (sender, receiver) = sync_channel(1);
@@ -2315,8 +2380,7 @@ pub fn run_with_services(
         receiver,
         work_sender,
         monitor,
-        checker,
-        Box::new(browser),
+        services,
     )));
     let result = unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
