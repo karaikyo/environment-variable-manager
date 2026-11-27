@@ -745,6 +745,8 @@ fn preview_child() {
             select(variables, 0);
             assert_eq!(text(preview), r"D:\Next");
 
+            SendMessageW(search, WM_SETTEXT, 0, [0u16].as_ptr() as isize);
+            assert_eq!(SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0), 3);
             select(variables, 2);
             start_row(2);
             assert_eq!(text(editor), "row-2");
