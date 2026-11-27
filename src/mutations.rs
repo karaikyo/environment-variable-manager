@@ -197,8 +197,8 @@ impl Application {
             self.storage_error = Some(message.clone());
             return Err(message);
         }
-        self.variables
-            .retain(|v| !(v.scope == scope && same_name(&v.name, name)));
+        let variables = std::sync::Arc::make_mut(&mut self.variables);
+        variables.retain(|v| !(v.scope == scope && same_name(&v.name, name)));
         if let Some(baseline) = &mut self.baseline {
             baseline.retain(|v| !(v.scope == scope && same_name(&v.name, name)));
             if let Some(desired) = desired {
@@ -206,7 +206,7 @@ impl Application {
             }
         }
         if let Some(desired) = desired {
-            self.variables.push(desired.clone());
+            variables.push(desired.clone());
         }
         self.drafts
             .retain(|d| !(d.scope == scope && same_name(&d.name, name)));

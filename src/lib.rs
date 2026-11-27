@@ -11,7 +11,10 @@ mod storage;
 mod system_libraries;
 pub mod update_check;
 mod windows_startup;
-use std::path::{Path, PathBuf};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 
 /// Maximum supported raw registry value, including a UTF-16 terminator.
@@ -145,6 +148,13 @@ pub struct Draft {
     pub conflict: bool,
 }
 impl Draft {
+    fn has_changes(&self) -> bool {
+        self.entries.is_empty()
+            || self.base.as_ref().is_none_or(|base| {
+                self.registry_type != base.registry_type
+                    || Some(self.entries.join(";")) != base.raw_text()
+            })
+    }
     /// Shared Save gate and inline error; size includes separators and terminator.
     pub fn validation_error(&self) -> Option<&'static str> {
         if !valid_name(&self.name) {
@@ -165,8 +175,14 @@ impl Draft {
         None
     }
 }
+fn select_variable<'a>(values: &'a [Variable], scope: Scope, name: &str) -> Option<&'a Variable> {
+    values
+        .iter()
+        .find(|value| value.scope == scope && same_name(&value.name, name))
+}
+
 pub struct Application {
-    variables: Vec<Variable>,
+    variables: Arc<Vec<Variable>>,
     scope_errors: Vec<(Scope, String)>,
     monitoring_errors: Vec<(Scope, String)>,
     baseline: Option<Vec<Variable>>,
@@ -178,7 +194,7 @@ pub struct Application {
 impl Application {
     pub fn open(reader: &dyn RegistryReader, data_directory: &Path) -> Self {
         let mut app = Self {
-            variables: Vec::new(),
+            variables: Arc::default(),
             scope_errors: Vec::new(),
             monitoring_errors: Vec::new(),
             baseline: None,
@@ -189,7 +205,7 @@ impl Application {
         };
         for scope in [Scope::User, Scope::System] {
             match reader.read_scope(scope) {
-                Ok(mut values) => app.variables.append(&mut values),
+                Ok(mut values) => Arc::make_mut(&mut app.variables).append(&mut values),
                 Err(error) => app.scope_errors.push((scope, error)),
             }
         }
@@ -214,7 +230,7 @@ impl Application {
             }
         }
         // Reconcile the successful startup reads without a second, racy enumeration.
-        struct StartupSnapshot(Vec<Variable>, Vec<(Scope, String)>);
+        struct StartupSnapshot(Arc<Vec<Variable>>, Vec<(Scope, String)>);
         impl RegistryReader for StartupSnapshot {
             fn read_scope(&self, scope: Scope) -> Result<Vec<Variable>, String> {
                 if let Some((_, error)) = self.1.iter().find(|(s, _)| *s == scope) {
@@ -308,8 +324,9 @@ impl Application {
                     }
                 }
             }
-            self.variables.retain(|v| v.scope != scope);
-            self.variables.extend(values.clone());
+            let variables = Arc::make_mut(&mut self.variables);
+            variables.retain(|v| v.scope != scope);
+            variables.extend(values.clone());
             if self.storage_error.is_some() || !self.monitoring_errors.is_empty() {
                 continue;
             }
@@ -374,19 +391,21 @@ impl Application {
             .collect()
     }
     pub fn select(&self, scope: Scope, name: &str) -> Option<&Variable> {
-        self.variables
-            .iter()
-            .find(|v| v.scope == scope && same_name(&v.name, name))
+        select_variable(&self.variables, scope, name)
     }
     /// Session edits include creations, invalid edits and edits on unselected variables.
     pub fn has_unsaved_edits(&self) -> bool {
-        self.drafts.iter().any(|d| {
-            d.entries.is_empty()
-                || d.base.as_ref().is_none_or(|base| {
-                    d.registry_type != base.registry_type
-                        || Some(d.entries.join(";")) != base.raw_text()
-                })
-        })
+        self.drafts.iter().any(Draft::has_changes)
+    }
+    /// Drop a desktop row edit that returned to its original saved value.
+    pub(crate) fn remove_unchanged_draft(&mut self, scope: Scope, name: &str) -> bool {
+        let Some(index) = self.drafts.iter().position(|draft| {
+            draft.scope == scope && same_name(&draft.name, name) && !draft.has_changes()
+        }) else {
+            return false;
+        };
+        self.drafts.remove(index);
+        true
     }
     /// Explicit exit only: saved values, history and pending recovery are untouched.
     pub fn discard_session_drafts(&mut self) {
@@ -511,10 +530,10 @@ impl Application {
             .read_scope(scope)?
             .into_iter()
             .find(|v| same_name(&v.name, name));
-        self.variables
-            .retain(|v| !(v.scope == scope && same_name(&v.name, name)));
+        let variables = Arc::make_mut(&mut self.variables);
+        variables.retain(|v| !(v.scope == scope && same_name(&v.name, name)));
         if let Some(current) = current {
-            self.variables.push(current);
+            variables.push(current);
         }
         self.drafts
             .retain(|d| !(d.scope == scope && same_name(&d.name, name)));

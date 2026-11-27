@@ -1,7 +1,7 @@
 //! Read-only expansion of a value entry against saved variables.
 
-use crate::{same_name, Application, Scope, Variable};
-use std::ptr::null_mut;
+use crate::{same_name, select_variable, valid_name, Application, Scope, Variable};
+use std::{ptr::null_mut, sync::Arc};
 use windows_sys::Win32::{
     Foundation::MAX_PATH,
     Globalization::lstrlenW,
@@ -54,6 +54,26 @@ pub struct Preview {
 impl Application {
     /// Expand a raw value entry for display using the latest observed saved values.
     pub fn expanded_entry(&self, scope: Scope, raw: &str, builtins: &Builtins) -> Preview {
+        self.preview_snapshot().expanded_entry(scope, raw, builtins)
+    }
+
+    pub(crate) fn preview_snapshot(&self) -> SavedEntryPreview {
+        SavedEntryPreview {
+            values: self.variables.clone(),
+            user_unavailable: self.scope_error(Scope::User).is_some(),
+            system_unavailable: self.scope_error(Scope::System).is_some(),
+        }
+    }
+}
+
+/// Keep the last observed saved values available while the worker obtains new ones.
+pub(crate) struct SavedEntryPreview {
+    values: Arc<Vec<Variable>>,
+    user_unavailable: bool,
+    system_unavailable: bool,
+}
+impl SavedEntryPreview {
+    pub(crate) fn expanded_entry(&self, scope: Scope, raw: &str, builtins: &Builtins) -> Preview {
         if !raw.contains('%') {
             return Preview {
                 text: raw.to_owned(),
@@ -62,7 +82,7 @@ impl Application {
             };
         }
         let mut expansion = Expansion {
-            app: self,
+            saved: self,
             scope,
             builtins,
             active: Vec::new(),
@@ -89,7 +109,7 @@ impl Application {
 struct LimitReached;
 
 struct Expansion<'a> {
-    app: &'a Application,
+    saved: &'a SavedEntryPreview,
     scope: Scope,
     builtins: &'a Builtins,
     active: Vec<String>,
@@ -106,7 +126,8 @@ impl Expansion<'_> {
             let Some((name, rest)) = tail.split_once('%') else {
                 return self.push(&input[prefix.len()..]);
             };
-            if name.is_empty() {
+            if !valid_name(name) {
+                // A literal percent must not consume the start of a later reference.
                 self.push("%")?;
                 input = tail;
                 continue;
@@ -164,17 +185,17 @@ impl Expansion<'_> {
 
     fn saved_value(&self, name: &str) -> Result<Option<&Variable>, ()> {
         if self.scope == Scope::User {
-            if self.app.scope_error(Scope::User).is_some() {
+            if self.saved.user_unavailable {
                 return Err(());
             }
-            if let Some(value) = self.app.select(Scope::User, name) {
+            if let Some(value) = select_variable(&self.saved.values, Scope::User, name) {
                 return Ok(Some(value));
             }
         }
-        if self.app.scope_error(Scope::System).is_some() {
+        if self.saved.system_unavailable {
             return Err(());
         }
-        Ok(self.app.select(Scope::System, name))
+        Ok(select_variable(&self.saved.values, Scope::System, name))
     }
 
     fn leave_literal(&mut self, token: &str) -> Result<(), LimitReached> {

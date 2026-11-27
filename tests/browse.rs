@@ -271,6 +271,9 @@ fn preview_uses_saved_precedence_and_preserves_literal_text() {
     let plain = app.expanded_entry(Scope::User, r"  \\host\雪, name  ", &builtins);
     assert_eq!(plain.text, r"  \\host\雪, name  ");
     assert!(!plain.incomplete);
+    let literal_percent = app.expanded_entry(Scope::System, "50%= %SystemRoot%", &builtins);
+    assert_eq!(literal_percent.text, r"50%= C:\Windows");
+    assert!(!literal_percent.incomplete);
     std::fs::remove_dir_all(path).unwrap();
 }
 

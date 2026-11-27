@@ -9,14 +9,17 @@ use environment_variable_manager::{
 use std::{
     path::PathBuf,
     process::Command,
-    sync::{Arc, Mutex},
+    sync::{
+        atomic::{AtomicU8, Ordering},
+        Arc, Mutex,
+    },
     time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::*,
     UI::{
         Controls::*,
-        Input::KeyboardAndMouse::{IsWindowEnabled, VK_ESCAPE, VK_F2, VK_RETURN},
+        Input::KeyboardAndMouse::{IsWindowEnabled, VK_ESCAPE, VK_F2, VK_RETURN, VK_TAB},
         WindowsAndMessaging::*,
     },
 };
@@ -52,9 +55,20 @@ impl RegistryWriter for Fixture {
 struct PreviewRegistry {
     saved: Arc<Mutex<Vec<Variable>>>,
     writes: Arc<Mutex<Vec<Variable>>>,
+    read_pause: Arc<AtomicU8>,
 }
 impl RegistryReader for PreviewRegistry {
     fn read_scope(&self, scope: Scope) -> Result<Vec<Variable>, String> {
+        if scope == Scope::User
+            && self
+                .read_pause
+                .compare_exchange(1, 2, Ordering::SeqCst, Ordering::SeqCst)
+                .is_ok()
+        {
+            while self.read_pause.load(Ordering::SeqCst) == 2 {
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        }
         Ok(self
             .saved
             .lock()
@@ -416,6 +430,7 @@ fn preview_child() {
             Variable::text(Scope::System, NAME, r"%USERPROFILE%\bin;%unknown%\x", false),
         ])),
         writes: Arc::default(),
+        read_pause: Arc::default(),
     };
     let observed = registry.clone();
     let query = Application::open(&registry, &directory);
@@ -522,7 +537,83 @@ fn preview_child() {
                 Some(SAVED)
             );
             assert_eq!(history[0].after.as_ref().unwrap().registry_type, 2);
+            drop(writes);
+            wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
+
+            start_row(0);
+            SendMessageW(editor, EM_SETSEL, usize::MAX, -1);
+            {
+                let mut saved = observed.saved.lock().unwrap();
+                let variable = saved
+                    .iter_mut()
+                    .find(|v| v.scope == Scope::User && v.name == NAME)
+                    .unwrap();
+                *variable = Variable::text(Scope::User, NAME, "external", true);
+            }
+            observed.read_pause.store(1, Ordering::SeqCst);
+            SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
+            wait(|| observed.read_pause.load(Ordering::SeqCst) == 2);
+            SendMessageW(editor, WM_CHAR, b'!' as usize, 0);
+            let during_refresh = text(editor);
+            let preview_during_refresh = text(preview);
+            observed.read_pause.store(0, Ordering::SeqCst);
+            assert_eq!(during_refresh, r"%systemroot%\System32!");
+            assert_eq!(preview_during_refresh, r"C:\Windows\System32!");
+            wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
+            assert_ne!(IsWindowVisible(editor), 0);
+            assert_eq!(text(editor), r"%systemroot%\System32!");
+            assert_eq!(text(preview), r"C:\Windows\System32!");
+            assert_eq!(IsWindowEnabled(save), 0, "external conflict blocks Save");
+            assert_eq!(observed.writes.lock().unwrap().len(), 1);
+            SendMessageW(window, WM_COMMAND, 111, 0);
+            wait(|| text(preview) == "external");
+            assert_eq!(IsWindowVisible(editor), 0);
+
+            for (key, expected) in [
+                (VK_TAB, "external?"),
+                (VK_RETURN, "external?"),
+                (VK_ESCAPE, "external"),
+            ] {
+                start_row(0);
+                SendMessageW(editor, EM_SETSEL, usize::MAX, -1);
+                observed.read_pause.store(1, Ordering::SeqCst);
+                SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
+                wait(|| observed.read_pause.load(Ordering::SeqCst) == 2);
+                SendMessageW(editor, WM_CHAR, b'?' as usize, 0);
+                finish(key);
+                assert_eq!(text(preview), expected);
+                observed.read_pause.store(0, Ordering::SeqCst);
+                wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
+                assert_eq!(text(preview), expected);
+                assert_eq!(IsWindowEnabled(save) != 0, key != VK_ESCAPE);
+                SendMessageW(window, WM_COMMAND, 111, 0);
+                wait(|| {
+                    text(preview) == "external" && IsWindowEnabled(GetDlgItem(window, 113)) != 0
+                });
+            }
+
+            observed
+                .saved
+                .lock()
+                .unwrap()
+                .retain(|v| v.scope != Scope::User || v.name != NAME);
+            SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
+            wait(|| SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0) == 2);
+            assert_eq!(
+                SendMessageW(
+                    variables,
+                    LVM_GETNEXTITEM,
+                    usize::MAX,
+                    LVNI_SELECTED as isize
+                ),
+                -1
+            );
+            assert_eq!(SendMessageW(entries, LVM_GETITEMCOUNT, 0, 0), 0);
+            assert_eq!(text(preview), "");
+            select(variables, 0);
+            assert_eq!(text(preview), r"D:\Next");
         });
+        observed.read_pause.store(0, Ordering::SeqCst);
         SendMessageW(window, WM_COMMAND, 151, 0);
         wait(|| {
             IsWindow(window) == 0

@@ -3,7 +3,7 @@ use crate::update_check::{
     Release, UpdateChecker, UpdateStatus, WindowsTransport, CURRENT_VERSION,
 };
 use crate::{
-    entry_expansion::Builtins,
+    entry_expansion::{Builtins, SavedEntryPreview},
     lifecycle::{ExitDecision, Lifecycle},
     native_lifecycle::{self, Tray},
     startup::{Startup, StartupRegistration, WindowsStartup},
@@ -138,6 +138,26 @@ struct RowEdit {
     index: usize,
     original: String,
     initial_text: String,
+    had_draft: bool,
+}
+
+struct ObservingRow {
+    scope: Scope,
+    name: String,
+    snapshot: SavedEntryPreview,
+    pending_entries: Option<Vec<String>>,
+    remove_unchanged: bool,
+}
+impl ObservingRow {
+    fn apply(self, app: &mut Application) -> Result<(), String> {
+        if let Some(entries) = self.pending_entries {
+            app.edit_entries(self.scope, &self.name, entries)?;
+        }
+        if self.remove_unchanged {
+            app.remove_unchanged_draft(self.scope, &self.name);
+        }
+        Ok(())
+    }
 }
 
 struct WindowState {
@@ -157,6 +177,9 @@ struct WindowState {
     entry_values: Vec<String>,
     filling: bool,
     row_edit: Option<RowEdit>,
+    observing_row: Option<ObservingRow>,
+    observation_pending: bool,
+    awaiting_variable_selection: bool,
     discard_reload: bool,
     dpi: u32,
     font: HFONT,
@@ -215,6 +238,9 @@ impl WindowState {
             entry_values: Vec::new(),
             filling: false,
             row_edit: None,
+            observing_row: None,
+            observation_pending: false,
+            awaiting_variable_selection: false,
             discard_reload: false,
             dpi: 96,
             font: null_mut(),
@@ -726,6 +752,11 @@ impl WindowState {
         match self.receiver.try_recv() {
             Ok(response) => {
                 let mut response = response;
+                if let Some(observing) = self.observing_row.take() {
+                    if let Err(error) = observing.apply(&mut response.app) {
+                        response.message = Some(error);
+                    }
+                }
                 self.app = Some(response.app);
                 if let Some((preferred, startup)) = response.startup {
                     SendMessageW(
@@ -747,7 +778,8 @@ impl WindowState {
                 }
                 EnableWindow(self.startup, 1);
                 let preserve_entry = !std::mem::take(&mut self.discard_reload);
-                self.populate_entries(preserve_entry);
+                let observation = std::mem::take(&mut self.observation_pending);
+                self.populate_entries(preserve_entry, observation);
                 SendMessageW(self.editor, EM_SETREADONLY, 0, 0);
                 for hwnd in [self.search, self.filter, self.variables] {
                     EnableWindow(hwnd, 1);
@@ -802,9 +834,9 @@ impl WindowState {
         }
     }
     unsafe fn populate(&mut self) {
-        self.populate_entries(true);
+        self.populate_entries(true, false);
     }
-    unsafe fn populate_entries(&mut self, preserve_entry: bool) {
+    unsafe fn populate_entries(&mut self, preserve_entry: bool, observation: bool) {
         let Some(app) = &self.app else {
             return;
         };
@@ -861,15 +893,17 @@ impl WindowState {
                 ],
             );
         }
-        let row = selected
-            .as_ref()
-            .and_then(|wanted| {
-                self.visible
-                    .iter()
-                    .position(|v| v.0 == wanted.0 && crate::same_name(&v.1, &wanted.1))
-            })
-            .unwrap_or(0);
-        if !self.visible.is_empty() {
+        let row = selected.as_ref().and_then(|wanted| {
+            self.visible
+                .iter()
+                .position(|v| v.0 == wanted.0 && crate::same_name(&v.1, &wanted.1))
+        });
+        if observation && selected.is_some() && row.is_none() {
+            self.awaiting_variable_selection = true;
+        }
+        if let Some(row) = row.or_else(|| {
+            (!self.awaiting_variable_selection && !self.visible.is_empty()).then_some(0)
+        }) {
             select_row(self.variables, row);
         }
         self.filling = false;
@@ -1018,6 +1052,15 @@ impl WindowState {
         }
         self.align_editor();
         self.edit_gate();
+        if let Some(error) = self
+            .app
+            .as_ref()
+            .zip(self.selected())
+            .and_then(|(app, (scope, name))| app.draft(scope, &name))
+            .and_then(|draft| draft.validation_error())
+        {
+            SetWindowTextW(self.status, wide(error).as_ptr());
+        }
     }
     unsafe fn render_preview(&self, label: &str, value: &str) {
         SetWindowTextW(self.entry_label, wide(label).as_ptr());
@@ -1029,10 +1072,18 @@ impl WindowState {
         if let Some((index, entry)) = selected_index(self.entries)
             .and_then(|index| self.entry_values.get(index).map(|entry| (index, entry)))
         {
-            let Some((app, (scope, _))) = self.app.as_ref().zip(self.selected()) else {
+            let Some((scope, _)) = self.selected() else {
                 return;
             };
-            let preview = app.expanded_entry(scope, entry, &self.builtins);
+            let preview = if let Some(app) = &self.app {
+                app.expanded_entry(scope, entry, &self.builtins)
+            } else if let Some(observing) = &self.observing_row {
+                observing
+                    .snapshot
+                    .expanded_entry(scope, entry, &self.builtins)
+            } else {
+                return;
+            };
             let state = if preview.limit_reached {
                 " (expansion limit reached)"
             } else if preview.incomplete {
@@ -1240,12 +1291,17 @@ impl WindowState {
         select_row(self.entries, index);
         SendMessageW(self.entries, LVM_ENSUREVISIBLE, index, 0);
         SetWindowTextW(self.editor, wide(&original).as_ptr());
+        let had_draft = self
+            .app
+            .as_ref()
+            .is_some_and(|app| app.draft(scope, &name).is_some());
         self.row_edit = Some(RowEdit {
             scope,
             name,
             index,
             original,
             initial_text: window_text(self.editor),
+            had_draft,
         });
         self.filling = false;
         if self.align_editor() {
@@ -1327,6 +1383,16 @@ impl WindowState {
         if let Some(edit) = self.row_edit.take() {
             ShowWindow(self.editor, SW_HIDE);
             self.set_entry_text(edit.scope, &edit.name, edit.index, edit.original);
+            if !edit.had_draft {
+                if let Some(app) = &mut self.app {
+                    if app.remove_unchanged_draft(edit.scope, &edit.name) {
+                        self.show_variable(true);
+                        SetWindowTextW(self.status, wide("Row edit cancelled.").as_ptr());
+                    }
+                } else if let Some(observing) = &mut self.observing_row {
+                    observing.remove_unchanged = true;
+                }
+            }
         }
     }
     unsafe fn inline_key(&mut self, parent: HWND, message: &MSG) -> bool {
@@ -1334,15 +1400,16 @@ impl WindowState {
             return false;
         }
         let shift = GetKeyState(VK_SHIFT as i32) < 0;
+        let can_edit = self.app.is_some() || self.observing_row.is_some();
         match message.wParam as u16 {
             VK_ESCAPE => {
-                if self.app.is_some() {
+                if can_edit {
                     self.cancel_row();
                     SetFocus(self.entries);
                 }
             }
             VK_RETURN if shift => {
-                if self.app.is_some() {
+                if can_edit {
                     SendMessageW(
                         self.editor,
                         EM_REPLACESEL,
@@ -1365,7 +1432,7 @@ impl WindowState {
         true
     }
     unsafe fn edited(&mut self) {
-        if self.filling || self.app.is_none() {
+        if self.filling {
             return;
         }
         let Some(edit) = &self.row_edit else { return };
@@ -1381,22 +1448,32 @@ impl WindowState {
         if self.entry_values.get(index).is_none_or(|old| *old == text) {
             return;
         }
-        let Some(app) = &mut self.app else { return };
         let previous = std::mem::replace(&mut self.entry_values[index], text);
-        let message = match app.edit_entries(scope, name, self.entry_values.clone()) {
-            Ok(()) => app
-                .draft(scope, name)
-                .and_then(|draft| draft.validation_error())
-                .unwrap_or(
-                    "Unsaved draft. Save applies directly; Discard reloads this variable only.",
-                )
-                .to_owned(),
-            Err(error) => {
-                self.entry_values[index] = previous;
-                error
-            }
-        };
-        SetWindowTextW(self.status, wide(&message).as_ptr());
+        if let Some(app) = &mut self.app {
+            let message = match app.edit_entries(scope, name, self.entry_values.clone()) {
+                Ok(()) => app
+                    .draft(scope, name)
+                    .and_then(|draft| draft.validation_error())
+                    .unwrap_or(
+                        "Unsaved draft. Save applies directly; Discard reloads this variable only.",
+                    )
+                    .to_owned(),
+                Err(error) => {
+                    self.entry_values[index] = previous;
+                    error
+                }
+            };
+            SetWindowTextW(self.status, wide(&message).as_ptr());
+        } else if let Some(row) = self
+            .observing_row
+            .as_mut()
+            .filter(|row| row.scope == scope && crate::same_name(&row.name, name))
+        {
+            row.pending_entries = Some(self.entry_values.clone());
+        } else {
+            self.entry_values[index] = previous;
+            return;
+        }
         let mut text = wide(&entry_preview(&self.entry_values[index]));
         let item = LVITEMW {
             iItem: index as i32,
@@ -1411,7 +1488,9 @@ impl WindowState {
             &item as *const _ as isize,
         );
         self.show_entry();
-        self.edit_gate();
+        if self.app.is_some() {
+            self.edit_gate();
+        }
     }
     unsafe fn entry_action(&mut self, id: usize) {
         self.finish_row();
@@ -1467,15 +1546,36 @@ impl WindowState {
     }
     unsafe fn refresh(&mut self, kind: RefreshKind) {
         self.edited();
-        let Some(app) = self.app.take() else {
+        let Some(mut app) = self.app.take() else {
             return;
         };
+        if let Some(edit) = &self.row_edit {
+            let remove_unchanged = app.draft(edit.scope, &edit.name).is_none();
+            // Reserve the base for typing during refresh so the worker detects
+            // conflicts against the visible row, even before its first change.
+            if !remove_unchanged
+                || app
+                    .edit_entries(edit.scope, &edit.name, self.entry_values.clone())
+                    .is_ok()
+            {
+                self.observing_row = Some(ObservingRow {
+                    scope: edit.scope,
+                    name: edit.name.clone(),
+                    snapshot: app.preview_snapshot(),
+                    pending_entries: None,
+                    remove_unchanged,
+                });
+            }
+        }
         if let Err(error) = self.sender.try_send(Work::Refresh(app, kind)) {
             let work = match error {
                 std::sync::mpsc::TrySendError::Full(work)
                 | std::sync::mpsc::TrySendError::Disconnected(work) => work,
             };
-            if let Work::Refresh(app, _) = work {
+            if let Work::Refresh(mut app, _) = work {
+                if let Some(observing) = self.observing_row.take() {
+                    let _ = observing.apply(&mut app);
+                }
                 self.app = Some(app);
             }
             let mut monitor = self.monitor.lock().unwrap();
@@ -1483,7 +1583,10 @@ impl WindowState {
             monitor.gap |= !matches!(kind, RefreshKind::Live);
             return;
         }
-        SendMessageW(self.editor, EM_SETREADONLY, 1, 0);
+        self.observation_pending = true;
+        if self.observing_row.is_none() {
+            SendMessageW(self.editor, EM_SETREADONLY, 1, 0);
+        }
         for hwnd in [
             self.search,
             self.filter,
@@ -1516,6 +1619,7 @@ impl WindowState {
             SetWindowTextW(self.status, wide(&error).as_ptr());
             return;
         }
+        self.awaiting_variable_selection = false;
         self.filling = true;
         SetWindowTextW(self.search, wide("").as_ptr());
         SendMessageW(
@@ -2070,6 +2174,7 @@ unsafe extern "system" fn window_proc(
             if (id == SEARCH && event == EN_CHANGE as usize)
                 || (id == FILTER && event == CBN_SELCHANGE as usize)
             {
+                state.awaiting_variable_selection = false;
                 state.populate();
             }
             0
@@ -2085,6 +2190,9 @@ unsafe extern "system" fn window_proc(
                     if (change.uOldState ^ change.uNewState) & LVIS_SELECTED != 0 {
                         state.finish_row();
                         if notification.idFrom == VARIABLES {
+                            if change.uNewState & LVIS_SELECTED != 0 {
+                                state.awaiting_variable_selection = false;
+                            }
                             state.show_variable(false);
                         } else {
                             state.show_entry();
@@ -2094,8 +2202,18 @@ unsafe extern "system" fn window_proc(
                 }
                 (ENTRIES, NM_DBLCLK) => {
                     let click = &*(lparam as *const NMITEMACTIVATE);
-                    if click.iSubItem == 1 && click.iItem >= 0 {
-                        state.start_row(click.iItem as usize);
+                    let mut hit = LVHITTESTINFO {
+                        pt: click.ptAction,
+                        ..Default::default()
+                    };
+                    let index = SendMessageW(
+                        state.entries,
+                        LVM_SUBITEMHITTEST,
+                        0,
+                        &mut hit as *mut _ as isize,
+                    );
+                    if index >= 0 {
+                        state.start_row(index as usize);
                     }
                 }
                 (ENTRIES, LVN_KEYDOWN) => {
