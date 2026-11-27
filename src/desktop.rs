@@ -144,7 +144,6 @@ struct RowEdit {
 struct ObservingRow {
     scope: Scope,
     name: String,
-    snapshot: SavedEntryPreview,
     pending_entries: Option<Vec<String>>,
     remove_unchanged: bool,
 }
@@ -173,6 +172,7 @@ struct WindowState {
     receiver: Receiver<Response>,
     sender: SyncSender<Work>,
     app: Option<Application>,
+    saved_preview: Option<SavedEntryPreview>,
     visible: Vec<(Scope, String)>,
     entry_values: Vec<String>,
     filling: bool,
@@ -234,6 +234,7 @@ impl WindowState {
             receiver,
             sender,
             app: None,
+            saved_preview: None,
             visible: Vec::new(),
             entry_values: Vec::new(),
             filling: false,
@@ -757,6 +758,7 @@ impl WindowState {
                         response.message = Some(error);
                     }
                 }
+                self.saved_preview = Some(response.app.preview_snapshot());
                 self.app = Some(response.app);
                 if let Some((preferred, startup)) = response.startup {
                     SendMessageW(
@@ -1075,15 +1077,10 @@ impl WindowState {
             let Some((scope, _)) = self.selected() else {
                 return;
             };
-            let preview = if let Some(app) = &self.app {
-                app.expanded_entry(scope, entry, &self.builtins)
-            } else if let Some(observing) = &self.observing_row {
-                observing
-                    .snapshot
-                    .expanded_entry(scope, entry, &self.builtins)
-            } else {
+            let Some(saved) = &self.saved_preview else {
                 return;
             };
+            let preview = saved.expanded_entry(scope, entry, &self.builtins);
             let state = if preview.limit_reached {
                 " (expansion limit reached)"
             } else if preview.incomplete {
@@ -1561,7 +1558,6 @@ impl WindowState {
                 self.observing_row = Some(ObservingRow {
                     scope: edit.scope,
                     name: edit.name.clone(),
-                    snapshot: app.preview_snapshot(),
                     pending_entries: None,
                     remove_unchanged,
                 });

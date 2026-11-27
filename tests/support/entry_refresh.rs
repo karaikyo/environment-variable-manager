@@ -540,6 +540,15 @@ fn preview_child() {
             drop(writes);
             wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
 
+            observed.read_pause.store(1, Ordering::SeqCst);
+            SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
+            wait(|| observed.read_pause.load(Ordering::SeqCst) == 2);
+            select(entries, 2);
+            let idle_preview = text(preview);
+            observed.read_pause.store(0, Ordering::SeqCst);
+            assert_eq!(idle_preview, r"D:\Next;D:\Other\tail");
+            wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
+
             start_row(0);
             SendMessageW(editor, EM_SETSEL, usize::MAX, -1);
             {
