@@ -19,6 +19,7 @@ use windows_sys::Win32::Globalization::{CompareStringOrdinal, CSTR_EQUAL};
 
 /// Maximum supported raw registry value, including a UTF-16 terminator.
 pub const MAX_VALUE_BYTES: usize = 16 * 1024 * 1024;
+const ENTRY_SEPARATOR: char = ';';
 pub(crate) fn valid_name(name: &str) -> bool {
     !name.is_empty() && !name.contains(['\0', '=']) && name.encode_utf16().count() <= 16383
 }
@@ -50,25 +51,36 @@ impl Variable {
     /// Decode supported Windows text without expanding references or trimming content.
     /// Keep original bytes available even when text cannot be represented safely.
     pub fn raw_text(&self) -> Option<String> {
+        Self::text_characters(self.text_bytes()?).collect()
+    }
+
+    fn text_bytes(&self) -> Option<&[u8]> {
         if !matches!(self.registry_type, 1 | 2) || self.bytes.len() % 2 != 0 {
             return None;
         }
-        let mut units: Vec<u16> = self
-            .bytes
-            .chunks_exact(2)
-            .map(|b| u16::from_le_bytes([b[0], b[1]]))
-            .collect();
-        if units.last() == Some(&0) {
-            units.pop();
-        }
-        if units.contains(&0) {
-            return None;
-        }
-        String::from_utf16(&units).ok()
+        Some(self.bytes.strip_suffix(&[0, 0]).unwrap_or(&self.bytes))
     }
+
+    fn text_characters(bytes: &[u8]) -> impl Iterator<Item = Option<char>> + '_ {
+        char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|unit| u16::from_le_bytes([unit[0], unit[1]])),
+        )
+        .map(|codepoint| codepoint.ok().filter(|&ch| ch != '\0'))
+    }
+
+    pub(crate) fn has_multiple_entries(&self) -> bool {
+        self.text_bytes().is_some_and(|bytes| {
+            let separator = (ENTRY_SEPARATOR as u16).to_le_bytes();
+            bytes.chunks_exact(2).any(|unit| unit == separator)
+                && Self::text_characters(bytes).all(|ch| ch.is_some())
+        })
+    }
+
     pub fn entries(&self) -> Option<Vec<String>> {
         self.raw_text()
-            .map(|value| value.split(';').map(str::to_owned).collect())
+            .map(|value| value.split(ENTRY_SEPARATOR).map(str::to_owned).collect())
     }
     pub fn read_only(&self) -> bool {
         !valid_name(&self.name) || self.bytes.len() > MAX_VALUE_BYTES || self.raw_text().is_none()

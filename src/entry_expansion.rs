@@ -71,8 +71,22 @@ impl Application {
     }
 
     pub(crate) fn preview_snapshot(&self) -> SavedEntryPreview {
+        let mut user_lists = HashSet::new();
+        let mut system_lists = HashSet::new();
+        for value in self.variables.iter().filter(|value| {
+            !value.name.eq_ignore_ascii_case("PATH") && value.has_multiple_entries()
+        }) {
+            match value.scope {
+                Scope::User => &mut user_lists,
+                Scope::System => &mut system_lists,
+            }
+            .insert(value.name.clone());
+        }
+
         SavedEntryPreview {
             values: self.variables.clone(),
+            user_lists,
+            system_lists,
             user_unavailable: self.scope_error(Scope::User).is_some(),
             system_unavailable: self.scope_error(Scope::System).is_some(),
         }
@@ -82,6 +96,8 @@ impl Application {
 /// Keep the last observed saved values available while the worker obtains new ones.
 pub(crate) struct SavedEntryPreview {
     values: Arc<Vec<Variable>>,
+    user_lists: HashSet<String>,
+    system_lists: HashSet<String>,
     user_unavailable: bool,
     system_unavailable: bool,
 }
@@ -106,7 +122,6 @@ impl SavedEntryPreview {
             builtins,
             active: Vec::new(),
             owner,
-            multi_entry_values: HashSet::new(),
             remaining_references: MAX_REFERENCES,
             remaining_input_bytes: MAX_INPUT_BYTES,
             output: String::new(),
@@ -138,7 +153,6 @@ struct Expansion<'a> {
     builtins: &'a Builtins,
     active: Vec<&'a Variable>,
     owner: Option<&'a str>,
-    multi_entry_values: HashSet<*const Variable>,
     remaining_references: usize,
     remaining_input_bytes: usize,
     output: String,
@@ -177,12 +191,11 @@ impl<'a> Expansion<'a> {
 
         match self.saved_value(name) {
             Ok(Some(value)) => {
-                let identity = ptr::from_ref(value);
-                if self.multi_entry_values.contains(&identity) {
-                    return self.push(token);
-                }
-                if is_multi_entry_text(value) {
-                    self.multi_entry_values.insert(identity);
+                let lists = match value.scope {
+                    Scope::User => &self.saved.user_lists,
+                    Scope::System => &self.saved.system_lists,
+                };
+                if lists.contains(&value.name) {
                     return self.push(token);
                 }
                 if let Some(start) = self
@@ -271,21 +284,6 @@ impl<'a> Expansion<'a> {
         self.output.push_str(text);
         Ok(())
     }
-}
-
-// A list is kept intact even if decoding it would exhaust the expansion budget.
-fn is_multi_entry_text(value: &Variable) -> bool {
-    if !matches!(value.registry_type, 1 | 2) || value.bytes.len() % 2 != 0 {
-        return false;
-    }
-    let bytes = value.bytes.strip_suffix(&[0, 0]).unwrap_or(&value.bytes);
-    bytes.chunks_exact(2).any(|unit| unit == b";\0")
-        && char::decode_utf16(
-            bytes
-                .chunks_exact(2)
-                .map(|unit| u16::from_le_bytes([unit[0], unit[1]])),
-        )
-        .all(|codepoint| codepoint.is_ok_and(|ch| ch != '\0'))
 }
 
 fn system_windows_directory() -> Option<String> {

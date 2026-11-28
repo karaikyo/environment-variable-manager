@@ -170,7 +170,7 @@ struct WindowState {
     confirm_exit: HWND,
     cancel_exit: HWND,
     monitor: std::sync::Arc<std::sync::Mutex<crate::resume::Monitoring>>,
-    receiver: Receiver<Response>,
+    receiver: Receiver<(Response, SavedEntryPreview)>,
     sender: SyncSender<Work>,
     app: Option<Application>,
     saved_preview: Option<SavedEntryPreview>,
@@ -215,7 +215,7 @@ struct WindowState {
 }
 impl WindowState {
     fn new(
-        receiver: Receiver<Response>,
+        receiver: Receiver<(Response, SavedEntryPreview)>,
         sender: SyncSender<Work>,
         monitor: std::sync::Arc<std::sync::Mutex<crate::resume::Monitoring>>,
         WindowServices {
@@ -772,14 +772,13 @@ impl WindowState {
     unsafe fn loaded(&mut self, parent: HWND) {
         crate::history_window::workers_settled();
         match self.receiver.try_recv() {
-            Ok(response) => {
-                let mut response = response;
+            Ok((mut response, preview)) => {
                 if let Some(observing) = self.observing_row.take() {
                     if let Err(error) = observing.apply(&mut response.app) {
                         response.message = Some(error);
                     }
                 }
-                self.saved_preview = Some(response.app.preview_snapshot());
+                self.saved_preview = Some(preview);
                 self.app = Some(response.app);
                 if let Some((preferred, startup)) = response.startup {
                     SendMessageW(
@@ -2439,12 +2438,16 @@ fn run_window(
             }
             let mut startup = Startup::initialize(&app, &registration, &executable);
             let startup_state = Some(startup_status(&mut startup, &registration));
+            let preview = app.preview_snapshot();
             if sender
-                .send(Response {
-                    app,
-                    message: None,
-                    startup: startup_state,
-                })
+                .send((
+                    Response {
+                        app,
+                        message: None,
+                        startup: startup_state,
+                    },
+                    preview,
+                ))
                 .is_err()
             {
                 return;
@@ -2557,7 +2560,8 @@ fn run_window(
                     startup = Startup::initialize(&response.app, &registration, &executable);
                 }
                 response.startup = Some(startup_status(&mut startup, &registration));
-                if sender.send(response).is_err() {
+                let preview = response.app.preview_snapshot();
+                if sender.send((response, preview)).is_err() {
                     break;
                 }
             }
