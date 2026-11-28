@@ -1411,20 +1411,18 @@ impl WindowState {
         }
         false
     }
-    unsafe fn hide_editor(&mut self) {
-        if self.row_edit.take().is_some() {
-            ShowWindow(self.editor_label, SW_HIDE);
-            ShowWindow(self.editor, SW_HIDE);
-        }
+    unsafe fn hide_editor(&mut self) -> Option<RowEdit> {
+        let edit = self.row_edit.take()?;
+        ShowWindow(self.editor_label, SW_HIDE);
+        ShowWindow(self.editor, SW_HIDE);
+        Some(edit)
     }
     unsafe fn finish_row(&mut self) {
         self.edited();
         self.hide_editor();
     }
     unsafe fn cancel_row(&mut self) {
-        if let Some(edit) = self.row_edit.take() {
-            ShowWindow(self.editor_label, SW_HIDE);
-            ShowWindow(self.editor, SW_HIDE);
+        if let Some(edit) = self.hide_editor() {
             self.set_entry_text(edit.scope, &edit.name, edit.index, edit.original);
             if !edit.had_draft {
                 if let Some(app) = &mut self.app {

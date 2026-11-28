@@ -280,8 +280,13 @@ fn observation_child() {
             let blank = ((client.bottom - 2) as isize) << 16 | 5;
             assert!(client.bottom - 2 > value_cell(entries, 2).bottom);
             for (target, position) in [(header, (5 << 16) | 5), (entries, blank)] {
+                let search = GetDlgItem(window, 101);
+                SendMessageW(search, EM_SETMODIFY, 0, 0);
+                PostMessageW(target, WM_LBUTTONDBLCLK, 1, position);
                 PostMessageW(target, WM_LBUTTONUP, 0, position);
-                SendMessageW(target, WM_LBUTTONDBLCLK, 1, position);
+                // Wait until the UI thread has dispatched the posted mouse gesture.
+                PostMessageW(search, EM_SETMODIFY, 1, 0);
+                wait(|| SendMessageW(search, EM_GETMODIFY, 0, 0) != 0);
                 assert_eq!(IsWindowVisible(editor), 0);
             }
             PostMessageW(entries, WM_LBUTTONDOWN, 1, point);
@@ -449,6 +454,9 @@ unsafe fn editor_accessible_name(editor: HWND) -> String {
         core::{BSTR, GUID},
         Win32::{System::Com::*, UI::Accessibility::CUIAutomation},
     };
+    const IUNKNOWN_RELEASE: usize = 2;
+    const AUTOMATION_ELEMENT_FROM_HANDLE: usize = 6;
+    const ELEMENT_CURRENT_NAME: usize = 23;
     type Interface = *mut *const usize;
     type Release = unsafe extern "system" fn(Interface) -> u32;
     type ElementFromHandle = unsafe extern "system" fn(Interface, HWND, *mut Interface) -> i32;
@@ -466,10 +474,11 @@ unsafe fn editor_accessible_name(editor: HWND) -> String {
         ) >= 0
     );
     let client = client as Interface;
-    let from_handle: ElementFromHandle = std::mem::transmute(*(*client).add(6));
+    let from_handle: ElementFromHandle =
+        std::mem::transmute(*(*client).add(AUTOMATION_ELEMENT_FROM_HANDLE));
     let mut element = null_mut();
     assert!(from_handle(client, editor, &mut element) >= 0);
-    let current_name: CurrentName = std::mem::transmute(*(*element).add(23));
+    let current_name: CurrentName = std::mem::transmute(*(*element).add(ELEMENT_CURRENT_NAME));
     let mut name: BSTR = null();
     assert!(current_name(element, &mut name) >= 0);
     let value = if name.is_null() {
@@ -482,7 +491,7 @@ unsafe fn editor_accessible_name(editor: HWND) -> String {
     };
     SysFreeString(name);
     for object in [element, client] {
-        let release: Release = std::mem::transmute(*(*object).add(2));
+        let release: Release = std::mem::transmute(*(*object).add(IUNKNOWN_RELEASE));
         release(object);
     }
     CoUninitialize();
@@ -897,6 +906,17 @@ fn preview_child() {
             assert_eq!(text(preview), r"D:\Next;D:\Other");
             finish(VK_ESCAPE);
             select(variables, 1);
+            select(entries, 1);
+            assert_eq!(text(preview), "%PATH%");
+            assert!(text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
+            {
+                let mut values = observed.saved.lock().unwrap();
+                *values.iter_mut().find(|v| v.name == "PATH").unwrap() =
+                    Variable::text(Scope::User, "PATH", r"C:\Tools;%ALIAS%", true);
+                values.push(Variable::text(Scope::User, "ALIAS", "%PATH%", true));
+            }
+            SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
+            wait(|| SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0) == 5);
             select(entries, 1);
             assert_eq!(text(preview), "%PATH%");
             assert!(text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));

@@ -156,8 +156,16 @@ impl Expansion<'_> {
             .remaining_references
             .checked_sub(1)
             .ok_or(LimitReached)?;
-        if self.active.iter().any(|active| same_name(active, name)) {
-            if self.owner.is_some_and(|owner| same_name(owner, name)) {
+        if let Some(start) = self
+            .active
+            .iter()
+            .position(|active| same_name(active, name))
+        {
+            if self.owner.is_some_and(|owner| {
+                self.active[start..]
+                    .iter()
+                    .any(|active| same_name(active, owner))
+            }) {
                 self.owner_cycle = true;
             }
             return self.leave_literal(token);
