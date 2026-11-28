@@ -898,7 +898,7 @@ fn preview_child() {
             observed.saved.lock().unwrap().push(Variable::text(
                 Scope::User,
                 "PATH",
-                r"C:\Tools;%PATH%",
+                r"%SystemRoot%\System32;%PATH%",
                 true,
             ));
             SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
@@ -909,6 +909,8 @@ fn preview_child() {
             assert_eq!(text(preview), r"C:\Windows %Dependency%");
             finish(VK_ESCAPE);
             select(variables, 1);
+            select(entries, 0);
+            assert_eq!(text(preview), r"C:\Windows\System32");
             select(entries, 1);
             assert_eq!(text(preview), "%PATH%");
             assert!(!text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
