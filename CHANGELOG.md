@@ -6,6 +6,8 @@ release; controlled native acceptance checks remain open.
 
 ## [Unreleased]
 
+## [0.1.6] - 2026-11-28
+
 ### Changed
 
 - Edit raw value entries directly in the list by double-clicking a row or

@@ -74,7 +74,7 @@ jobs:
   publish:
     env:
       # Only a tag explicitly selected for a full release is published as Latest.
-      FULL_RELEASE_TAG: v0.1.5
+      FULL_RELEASE_TAG: v0.1.6
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
     needs: build
     runs-on: ubuntu-latest
