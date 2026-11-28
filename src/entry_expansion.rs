@@ -1,7 +1,12 @@
 //! Read-only expansion of a value entry against saved variables.
 
 use crate::{same_name, select_variable, valid_name, Application, Scope, Variable};
-use std::{collections::HashSet, ptr, ptr::null_mut, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    ptr,
+    ptr::null_mut,
+    sync::Arc,
+};
 use windows_sys::Win32::{
     Foundation::MAX_PATH,
     Globalization::lstrlenW,
@@ -54,7 +59,7 @@ pub struct Preview {
 impl Application {
     /// Expand a raw value entry for display using the latest observed saved values.
     pub fn expanded_entry(&self, scope: Scope, raw: &str, builtins: &Builtins) -> Preview {
-        self.preview_snapshot()
+        self.preview_source()
             .expanded_entry(scope, None, raw, builtins)
     }
 
@@ -66,38 +71,62 @@ impl Application {
         raw: &str,
         builtins: &Builtins,
     ) -> Preview {
-        self.preview_snapshot()
+        self.preview_source()
             .expanded_entry(scope, Some(name), raw, builtins)
     }
 
     pub(crate) fn preview_snapshot(&self) -> SavedEntryPreview {
-        let mut user_lists = HashSet::new();
-        let mut system_lists = HashSet::new();
-        for value in self.variables.iter().filter(|value| {
-            !value.name.eq_ignore_ascii_case("PATH") && value.has_multiple_entries()
-        }) {
-            match value.scope {
-                Scope::User => &mut user_lists,
-                Scope::System => &mut system_lists,
-            }
-            .insert(value.name.clone());
-        }
+        let mut preview = self.preview_source();
+        preview.lists = Some(SavedLists::classify(&preview.values));
+        preview
+    }
 
+    fn preview_source(&self) -> SavedEntryPreview {
         SavedEntryPreview {
             values: self.variables.clone(),
-            user_lists,
-            system_lists,
+            lists: None,
             user_unavailable: self.scope_error(Scope::User).is_some(),
             system_unavailable: self.scope_error(Scope::System).is_some(),
         }
     }
 }
 
+#[derive(Default)]
+struct SavedLists {
+    user: HashSet<String>,
+    system: HashSet<String>,
+}
+
+impl SavedLists {
+    fn classify(values: &[Variable]) -> Self {
+        let mut lists = Self::default();
+        for value in values.iter().filter(|value| {
+            !value.name.eq_ignore_ascii_case("PATH") && value.has_multiple_entries()
+        }) {
+            match value.scope {
+                Scope::User => &mut lists.user,
+                Scope::System => &mut lists.system,
+            }
+            .insert(value.name.clone());
+        }
+        lists
+    }
+
+    fn contains(&self, value: &Variable) -> bool {
+        match value.scope {
+            Scope::User => &self.user,
+            Scope::System => &self.system,
+        }
+        .contains(&value.name)
+    }
+}
+
 /// Keep the last observed saved values available while the worker obtains new ones.
 pub(crate) struct SavedEntryPreview {
     values: Arc<Vec<Variable>>,
-    user_lists: HashSet<String>,
-    system_lists: HashSet<String>,
+    // The desktop gets prepared metadata. Standalone queries classify only
+    // values reached by the requested entry.
+    lists: Option<SavedLists>,
     user_unavailable: bool,
     system_unavailable: bool,
 }
@@ -122,6 +151,7 @@ impl SavedEntryPreview {
             builtins,
             active: Vec::new(),
             owner,
+            queried_lists: HashMap::new(),
             remaining_references: MAX_REFERENCES,
             remaining_input_bytes: MAX_INPUT_BYTES,
             output: String::new(),
@@ -153,6 +183,7 @@ struct Expansion<'a> {
     builtins: &'a Builtins,
     active: Vec<&'a Variable>,
     owner: Option<&'a str>,
+    queried_lists: HashMap<*const Variable, bool>,
     remaining_references: usize,
     remaining_input_bytes: usize,
     output: String,
@@ -191,11 +222,14 @@ impl<'a> Expansion<'a> {
 
         match self.saved_value(name) {
             Ok(Some(value)) => {
-                let lists = match value.scope {
-                    Scope::User => &self.saved.user_lists,
-                    Scope::System => &self.saved.system_lists,
+                let is_list = match &self.saved.lists {
+                    Some(lists) => lists.contains(value),
+                    None => *self
+                        .queried_lists
+                        .entry(ptr::from_ref(value))
+                        .or_insert_with(|| value.has_multiple_entries()),
                 };
-                if lists.contains(&value.name) {
+                if is_list {
                     return self.push(token);
                 }
                 if let Some(start) = self
