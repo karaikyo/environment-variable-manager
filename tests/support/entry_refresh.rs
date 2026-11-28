@@ -668,7 +668,10 @@ fn preview_child() {
                 *dependency = Variable::text(Scope::User, "Dependency", r"D:\Next;D:\Other", false);
             }
             SendMessageW(window, WM_SETTINGCHANGE, 0, 0);
-            wait(|| text(preview) == r"D:\Next;D:\Other\tail");
+            wait(|| {
+                text(preview) == r"%DEPENDENCY%\tail"
+                    && IsWindowEnabled(GetDlgItem(window, 113)) != 0
+            });
             assert_ne!(IsWindowVisible(editor), 0);
             assert_eq!(text(editor), r"%DEPENDENCY%\tail");
             assert_eq!(SendMessageW(editor, EM_GETSEL, 0, 0), 5 << 16 | 2);
@@ -729,7 +732,7 @@ fn preview_child() {
             select(entries, 2);
             let idle_preview = text(preview);
             observed.read_pause.store(0, Ordering::SeqCst);
-            assert_eq!(idle_preview, r"D:\Next;D:\Other\tail");
+            assert_eq!(idle_preview, r"%DEPENDENCY%\tail");
             wait(|| IsWindowEnabled(GetDlgItem(window, 113)) != 0);
 
             let search = GetDlgItem(window, 101);
@@ -902,13 +905,13 @@ fn preview_child() {
             wait(|| SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0) == 4);
             select(variables, 0);
             start_row(0);
-            replace("%Dependency%");
-            assert_eq!(text(preview), r"D:\Next;D:\Other");
+            replace("%SystemRoot% %Dependency%");
+            assert_eq!(text(preview), r"C:\Windows %Dependency%");
             finish(VK_ESCAPE);
             select(variables, 1);
             select(entries, 1);
             assert_eq!(text(preview), "%PATH%");
-            assert!(text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
+            assert!(!text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
             {
                 let mut values = observed.saved.lock().unwrap();
                 *values.iter_mut().find(|v| v.name == "PATH").unwrap() =
@@ -919,7 +922,7 @@ fn preview_child() {
             wait(|| SendMessageW(variables, LVM_GETITEMCOUNT, 0, 0) == 5);
             select(entries, 1);
             assert_eq!(text(preview), "%PATH%");
-            assert!(text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
+            assert!(!text(GetWindow(preview, GW_HWNDPREV)).contains("incomplete expansion"));
         });
         observed.read_pause.store(0, Ordering::SeqCst);
         SendMessageW(window, WM_COMMAND, 151, 0);

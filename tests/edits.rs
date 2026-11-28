@@ -415,10 +415,7 @@ fn preview_reads_the_observed_value_while_save_keeps_raw_history() {
     let observed = Variable::text(Scope::User, "Other", "new;saved", false);
     registry.write_user(&observed).unwrap();
     app.observe(&registry);
-    assert_eq!(
-        app.expanded_entry(Scope::User, raw, &builtins).text,
-        " new;saved "
-    );
+    assert_eq!(app.expanded_entry(Scope::User, raw, &builtins).text, raw);
     assert_eq!(app.draft(Scope::User, "mixed").unwrap().entries, [raw, ""]);
     assert_eq!(
         app.draft(Scope::User, "Other").unwrap().entries,

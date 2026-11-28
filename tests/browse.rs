@@ -181,15 +181,46 @@ fn unnamed_registry_value_is_read_only_without_losing_its_empty_text() {
 }
 
 #[test]
-fn preview_expands_the_full_entry_from_the_selected_scope() {
+fn preview_leaves_path_and_multi_entry_references_literal() {
     use environment_variable_manager::entry_expansion::Builtins;
 
-    let path = directory("preview-scope");
-    let app = Application::open(&Fixture, &path);
-    let builtins = Builtins::default();
-    let user = app.expanded_entry(Scope::User, r"pre%pAtH%\bin", &builtins);
-    assert_eq!(user.text, r"pre a;;b,b;%SystemRoot%; a;\bin");
-    assert!(user.incomplete);
+    let path = directory("preview-literal-lists");
+    let oversized_list = format!("{};%MISSING%", "x".repeat(600_000));
+    let mut malformed_list = Variable::text(Scope::User, "MALFORMED", "x;", false);
+    malformed_list.bytes.extend_from_slice(&[0, 0]);
+    let app = Application::open(
+        &PreviewSnapshot(
+            vec![
+                Variable::text(Scope::System, "PATH", r"C:\Single", false),
+                Variable::text(Scope::User, "LIST", &oversized_list, true),
+                Variable::text(Scope::User, "TRAILING", "first;", false),
+                Variable::text(Scope::User, "ALIAS", "%LIST%", true),
+                malformed_list,
+            ],
+            None,
+        ),
+        &path,
+    );
+    let builtins = Builtins::new(Some(r"C:\Windows".into()), None);
+    let preview = app.expanded_entry(
+        Scope::User,
+        r"pre%pAtH%\bin %ALIAS% %LIST% %TRAILING% %SystemRoot%",
+        &builtins,
+    );
+    assert_eq!(
+        preview.text,
+        r"pre%pAtH%\bin %LIST% %LIST% %TRAILING% C:\Windows"
+    );
+    assert!(!preview.incomplete && !preview.limit_reached);
+
+    let invalid = app.expanded_entry(Scope::User, "%MALFORMED%", &builtins);
+    assert_eq!(invalid.text, "%MALFORMED%");
+    assert!(invalid.incomplete && !invalid.limit_reached);
+
+    let missing_path =
+        Application::open(&Empty, &path).expanded_entry(Scope::System, "%PATH%", &builtins);
+    assert_eq!(missing_path.text, "%PATH%");
+    assert!(!missing_path.incomplete);
     std::fs::remove_dir_all(path).unwrap();
 }
 
@@ -259,7 +290,7 @@ fn preview_uses_saved_precedence_and_preserves_literal_text() {
     let user = app.expanded_entry(Scope::User, raw, &builtins);
     assert_eq!(
         user.text,
-        " a 雪,\r\n%\\\\host\\share;a\\D:\\Profiles\\A%Li% \\\\host\\share;a final%"
+        " a 雪,\r\n%%JAVA_HOME%\\D:\\Profiles\\A%Li% %JAVA_HOME% final%"
     );
     assert!(!user.incomplete);
     let system = app.expanded_entry(Scope::System, raw, &builtins);
@@ -310,6 +341,45 @@ fn preview_keeps_unresolved_tokens_visible() {
     );
     assert!(preview.incomplete);
     assert!(!preview.limit_reached);
+    std::fs::remove_dir_all(path).unwrap();
+}
+
+#[test]
+fn selected_preview_keeps_scopes_distinct_and_stops_at_an_owner_cycle() {
+    use environment_variable_manager::entry_expansion::Builtins;
+
+    let path = directory("preview-selected-cycle");
+    let app = Application::open(
+        &PreviewSnapshot(
+            vec![
+                Variable::text(Scope::System, "CONFIG", "prefix%CONFIG%", true),
+                Variable::text(Scope::User, "SELF", "%SeLf%%LARGE%", true),
+                Variable::text(Scope::User, "LARGE", &"x".repeat(300_000), false),
+                Variable::text(Scope::User, "SINGLE", r"C:\Tools", false),
+                Variable::text(Scope::User, "RECURRENT", "prefix%ALIAS%", true),
+                Variable::text(Scope::User, "ALIAS", "%RECURRENT%", true),
+            ],
+            None,
+        ),
+        &path,
+    );
+    let builtins = Builtins::default();
+    for (name, raw, expected) in [
+        ("CONFIG", "%CONFIG%", "prefix%CONFIG%"),
+        ("SELF", "%SELF%", "%SELF%"),
+        ("RECURRENT", "%ALIAS%", "%RECURRENT%"),
+    ] {
+        let preview = app.expanded_selected_entry(Scope::User, name, raw, &builtins);
+        assert_eq!(preview.text, expected);
+        assert!(preview.incomplete && !preview.limit_reached);
+    }
+    let valid = app.expanded_selected_entry(Scope::User, "SINGLE", "%SINGLE%", &builtins);
+    assert_eq!(valid.text, r"C:\Tools");
+    assert!(!valid.incomplete);
+
+    let large = app.expanded_selected_entry(Scope::User, "SINGLE", "%LARGE%", &builtins);
+    assert_eq!(large.text, "%LARGE%");
+    assert!(large.limit_reached);
     std::fs::remove_dir_all(path).unwrap();
 }
 

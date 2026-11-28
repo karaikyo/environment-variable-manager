@@ -1,7 +1,7 @@
 //! Read-only expansion of a value entry against saved variables.
 
 use crate::{same_name, select_variable, valid_name, Application, Scope, Variable};
-use std::{ptr::null_mut, sync::Arc};
+use std::{collections::HashSet, ptr, ptr::null_mut, sync::Arc};
 use windows_sys::Win32::{
     Foundation::MAX_PATH,
     Globalization::lstrlenW,
@@ -58,6 +58,18 @@ impl Application {
             .expanded_entry(scope, None, raw, builtins)
     }
 
+    /// Preview an entry with the context of its selected variable.
+    pub fn expanded_selected_entry(
+        &self,
+        scope: Scope,
+        name: &str,
+        raw: &str,
+        builtins: &Builtins,
+    ) -> Preview {
+        self.preview_snapshot()
+            .expanded_entry(scope, Some(name), raw, builtins)
+    }
+
     pub(crate) fn preview_snapshot(&self) -> SavedEntryPreview {
         SavedEntryPreview {
             values: self.variables.clone(),
@@ -94,7 +106,7 @@ impl SavedEntryPreview {
             builtins,
             active: Vec::new(),
             owner,
-            owner_cycle: false,
+            multi_entry_values: HashSet::new(),
             remaining_references: MAX_REFERENCES,
             remaining_input_bytes: MAX_INPUT_BYTES,
             output: String::new(),
@@ -106,32 +118,35 @@ impl SavedEntryPreview {
                 incomplete: expansion.incomplete,
                 limit_reached: false,
             },
-            Err(LimitReached) => Preview {
+            Err(stop) => Preview {
                 text: raw.to_owned(),
                 incomplete: true,
-                limit_reached: true,
+                limit_reached: matches!(stop, ExpansionStop::Limit),
             },
         }
     }
 }
 
-struct LimitReached;
+enum ExpansionStop {
+    Limit,
+    OwnerCycle,
+}
 
 struct Expansion<'a> {
     saved: &'a SavedEntryPreview,
     scope: Scope,
     builtins: &'a Builtins,
-    active: Vec<String>,
+    active: Vec<&'a Variable>,
     owner: Option<&'a str>,
-    owner_cycle: bool,
+    multi_entry_values: HashSet<*const Variable>,
     remaining_references: usize,
     remaining_input_bytes: usize,
     output: String,
     incomplete: bool,
 }
 
-impl Expansion<'_> {
-    fn expand(&mut self, mut input: &str) -> Result<(), LimitReached> {
+impl<'a> Expansion<'a> {
+    fn expand(&mut self, mut input: &str) -> Result<(), ExpansionStop> {
         while let Some((prefix, tail)) = input.split_once('%') {
             self.push(prefix)?;
             let Some((name, rest)) = tail.split_once('%') else {
@@ -151,28 +166,38 @@ impl Expansion<'_> {
         self.push(input)
     }
 
-    fn expand_reference(&mut self, name: &str, token: &str) -> Result<(), LimitReached> {
+    fn expand_reference(&mut self, name: &str, token: &str) -> Result<(), ExpansionStop> {
         self.remaining_references = self
             .remaining_references
             .checked_sub(1)
-            .ok_or(LimitReached)?;
-        if let Some(start) = self
-            .active
-            .iter()
-            .position(|active| same_name(active, name))
-        {
-            if self.owner.is_some_and(|owner| {
-                self.active[start..]
-                    .iter()
-                    .any(|active| same_name(active, owner))
-            }) {
-                self.owner_cycle = true;
-            }
-            return self.leave_literal(token);
+            .ok_or(ExpansionStop::Limit)?;
+        if name.eq_ignore_ascii_case("PATH") {
+            return self.push(token);
         }
 
         match self.saved_value(name) {
             Ok(Some(value)) => {
+                let identity = ptr::from_ref(value);
+                if self.multi_entry_values.contains(&identity) {
+                    return self.push(token);
+                }
+                if is_multi_entry_text(value) {
+                    self.multi_entry_values.insert(identity);
+                    return self.push(token);
+                }
+                if let Some(start) = self
+                    .active
+                    .iter()
+                    .position(|active| ptr::eq(*active, value))
+                {
+                    if self.active[start..]
+                        .iter()
+                        .any(|active| self.is_owner(active))
+                    {
+                        return Err(ExpansionStop::OwnerCycle);
+                    }
+                    return self.leave_literal(token);
+                }
                 // Bound decoding independently of the output. A large saved
                 // value can expand to almost nothing.
                 let input_bytes = if matches!(value.registry_type, 1 | 2) {
@@ -183,28 +208,26 @@ impl Expansion<'_> {
                 let remaining_input_bytes = self
                     .remaining_input_bytes
                     .checked_sub(input_bytes)
-                    .ok_or(LimitReached)?;
+                    .ok_or(ExpansionStop::Limit)?;
                 let raw = value.raw_text();
                 self.remaining_input_bytes = remaining_input_bytes;
                 let Some(raw) = raw else {
                     return self.leave_literal(token);
                 };
                 if self.active.len() >= MAX_DEPTH {
-                    return Err(LimitReached);
+                    return Err(ExpansionStop::Limit);
                 }
-                self.active.push(name.to_owned());
+                self.active.push(value);
                 let start = self.output.len();
                 let result = self.expand(&raw);
                 self.active.pop();
-                result?;
-                // A reference back to the selected variable stands for its whole
-                // saved value. Keep the original token if that value recurses.
-                if self.owner_cycle && self.owner.is_some_and(|owner| same_name(owner, name)) {
-                    self.owner_cycle = false;
-                    self.output.truncate(start);
-                    return self.leave_literal(token);
+                match result {
+                    Err(ExpansionStop::OwnerCycle) if self.is_owner(value) => {
+                        self.output.truncate(start);
+                        self.leave_literal(token)
+                    }
+                    other => other,
                 }
-                Ok(())
             }
             Ok(None) => match self.builtins.get(name) {
                 Some(path) => self.push(path),
@@ -214,7 +237,14 @@ impl Expansion<'_> {
         }
     }
 
-    fn saved_value(&self, name: &str) -> Result<Option<&Variable>, ()> {
+    fn is_owner(&self, value: &Variable) -> bool {
+        value.scope == self.scope
+            && self
+                .owner
+                .is_some_and(|owner| same_name(owner, &value.name))
+    }
+
+    fn saved_value(&self, name: &str) -> Result<Option<&'a Variable>, ()> {
         if self.scope == Scope::User {
             if self.saved.user_unavailable {
                 return Err(());
@@ -229,18 +259,33 @@ impl Expansion<'_> {
         Ok(select_variable(&self.saved.values, Scope::System, name))
     }
 
-    fn leave_literal(&mut self, token: &str) -> Result<(), LimitReached> {
+    fn leave_literal(&mut self, token: &str) -> Result<(), ExpansionStop> {
         self.incomplete = true;
         self.push(token)
     }
 
-    fn push(&mut self, text: &str) -> Result<(), LimitReached> {
+    fn push(&mut self, text: &str) -> Result<(), ExpansionStop> {
         if text.len() > MAX_OUTPUT_BYTES - self.output.len() {
-            return Err(LimitReached);
+            return Err(ExpansionStop::Limit);
         }
         self.output.push_str(text);
         Ok(())
     }
+}
+
+// A list is kept intact even if decoding it would exhaust the expansion budget.
+fn is_multi_entry_text(value: &Variable) -> bool {
+    if !matches!(value.registry_type, 1 | 2) || value.bytes.len() % 2 != 0 {
+        return false;
+    }
+    let bytes = value.bytes.strip_suffix(&[0, 0]).unwrap_or(&value.bytes);
+    bytes.chunks_exact(2).any(|unit| unit == b";\0")
+        && char::decode_utf16(
+            bytes
+                .chunks_exact(2)
+                .map(|unit| u16::from_le_bytes([unit[0], unit[1]])),
+        )
+        .all(|codepoint| codepoint.is_ok_and(|ch| ch != '\0'))
 }
 
 fn system_windows_directory() -> Option<String> {
