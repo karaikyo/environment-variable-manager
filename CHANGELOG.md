@@ -10,7 +10,8 @@ release; controlled native acceptance checks remain open.
 
 - Edit raw value entries directly in the list by double-clicking a row or
   pressing F2. The selected entry pane shows a copyable, read-only preview
-  with Windows variable references expanded.
+  that expands eligible Windows variable references. `%PATH%` and references
+  to saved variables with multiple entries stay as written.
 
 ## [0.1.5] - 2026-11-21
 

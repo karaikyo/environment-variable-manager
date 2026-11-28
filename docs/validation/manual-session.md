@@ -32,7 +32,13 @@ that concrete session.
    Verify a single click selects and a double-click or F2 opens the raw value
    editor on the row. Check Enter, Escape, Tab and Save while the editor is open.
    Select a fixture entry containing %SystemRoot% or %USERPROFILE% and copy the
-   expanded preview. Compare the saved value and history against the raw entry.
+   expanded preview. In another owned user fixture entry, include `%Path%\bin`,
+   a reference to a fresh user variable with two saved entries, and
+   `%SystemRoot%`. Verify that the first two references stay as written and
+   `%SystemRoot%` expands. Repeat with an empty second entry by ending the
+   referenced variable's saved value with a separator. Confirm the preview
+   shows the regular expanded-value label.
+   Compare the saved value and history against the raw entry.
    Check editor alignment while scrolling and resizing at the intended display scale.
 4. Inspect selected and all-variable history. Verify added/edited entries in After,
    deleted entries in Before, neutral unchanged entries, text labels, exact empty

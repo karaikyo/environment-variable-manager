@@ -15,8 +15,14 @@ the download in your browser. Install the ZIP manually and keep `data/`.
 Browse and search user and system variables separately. Each value entry has its
 own row. Click a row to see its expanded value below the list. For example,
 %SystemRoot%\System32 displays the Windows installation path with \System32
-appended. The preview keeps references to %PATH% and other variables with
-multiple saved entries as written. The preview is read-only and copyable.
+appended. The preview is read-only and copyable.
+
+The preview keeps `%PATH%` references as written in either scope, even when
+PATH has a single entry. For example, `%Path%\bin` stays `%Path%\bin`. References
+to other saved variables with multiple entries also stay as written, including
+when reached through a nested reference. A trailing separator counts as an
+empty entry. Eligible references such as `%SystemRoot%` still expand in
+individual PATH rows.
 
 Double-click a row or press **F2** on the selected row to edit its raw text.
 **Enter** finishes the edit in the draft and **Esc** cancels the current row edit.
